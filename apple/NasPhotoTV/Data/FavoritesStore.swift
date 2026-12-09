@@ -8,32 +8,23 @@ final class FavoritesStore: ObservableObject {
     static let shared = FavoritesStore()
 
     private let defaults = UserDefaults.standard
-    private let legacyKey = "nas_photo_tv_favorites.ids"
-    private var scopeKey: String
+    private var scopeKey: String?
 
     @Published private(set) var ids: Set<String> = []
 
-    private init() {
-        scopeKey = "nas_photo_tv_favorites.ids"
-        ids = Set(defaults.stringArray(forKey: legacyKey) ?? [])
-    }
+    private init() {}
 
-    /// 切到某个账号分区：目标分区键完全不存在时，把旧单账号键迁移过去（一次）。
-    func load(accountId: String) {
-        let key = accountId.isEmpty
-            ? legacyKey
-            : "nas_photo_tv_favorites.ids_\(accountId)"
+    func load(access: FnOsAccess) {
+        // 旧键只有用户名，无法判断属于哪台 NAS。保留旧记录，避免自动归到错误账号。
+        let key = "nas_photo_tv_favorites.by_owner.\(access.ownerKey)"
         scopeKey = key
-        if defaults.object(forKey: key) == nil {
-            let migrated = Set(defaults.stringArray(forKey: legacyKey) ?? [])
-            defaults.set(Array(migrated), forKey: key)
-        }
         ids = Set(defaults.stringArray(forKey: key) ?? [])
     }
 
     func isFavorite(_ id: String) -> Bool { ids.contains(id) }
 
     func toggle(_ id: String) {
+        guard let scopeKey else { return }
         if ids.contains(id) { ids.remove(id) } else { ids.insert(id) }
         defaults.set(Array(ids), forKey: scopeKey)
     }
@@ -41,7 +32,7 @@ final class FavoritesStore: ObservableObject {
     /// 换账号/断开连接时清空内存快照（隐私），持久化数据保留在各自分区。
     func clear() {
         ids = []
-        scopeKey = legacyKey
+        scopeKey = nil
     }
 }
 

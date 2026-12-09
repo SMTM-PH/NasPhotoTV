@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,9 +79,21 @@ internal fun PhonePhotoScreen(
     modifier: Modifier = Modifier,
     nasBackup: PhonePhotoNasBackup? = null,
 ) {
+    key(nasBackup?.ownerKey) {
+        PhonePhotoSession(onClose, modifier, nasBackup)
+    }
+}
+
+@Composable
+private fun PhonePhotoSession(
+    onClose: () -> Unit,
+    modifier: Modifier,
+    nasBackup: PhonePhotoNasBackup?,
+) {
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
+    val ownerKey = nasBackup?.ownerKey
     var photos by remember(context) { mutableStateOf(emptyList<File>()) }
     var uploadVersion by remember { mutableIntStateOf(0) }
     var endpoint by remember { mutableStateOf<PhonePhotoEndpoint?>(null) }
@@ -91,7 +104,7 @@ internal fun PhonePhotoScreen(
     var closing by remember { mutableStateOf(false) }
     val nasStatus = nasBackup?.state?.collectAsStateWithLifecycle()?.value
     val receiver = remember(context, nasBackup) {
-        PhonePhotoUpload(context, nasBackup?.ownerKey) {
+        PhonePhotoUpload(context, ownerKey) {
             nasBackup?.requestSave()
             scope.launch { uploadVersion++ }
         }
@@ -102,7 +115,7 @@ internal fun PhonePhotoScreen(
     val displayFocus = remember { FocusRequester() }
 
     LaunchedEffect(context, uploadVersion) {
-        photos = withContext(Dispatchers.IO) { PhonePhotoFiles.photos(context) }
+        photos = withContext(Dispatchers.IO) { PhonePhotoFiles.photos(context, ownerKey) }
     }
 
     fun stopReceiving() {
@@ -175,11 +188,15 @@ internal fun PhonePhotoScreen(
 
         confirmingClear -> Box(surface, contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("清空电视上的接收照片？", color = TvColor.TextPrimary, fontSize = TvType.Section)
+                Text(
+                    if (ownerKey == null) "清空本机接收的照片？" else "清空当前账号接收的照片？",
+                    color = TvColor.TextPrimary,
+                    fontSize = TvType.Section,
+                )
                 Spacer(Modifier.height(TvDimen.SpaceS))
                 Text(
                     if ((nasStatus?.pendingCount ?: 0) > 0) {
-                        "将移除本机接收的 ${photos.size} 张照片，其中 ${nasStatus?.pendingCount} 张尚待保存到飞牛。"
+                        "将移除本机接收的 ${photos.size} 张照片，其中 ${nasStatus?.pendingCount} 张尚未确认入库。"
                     } else {
                         "将移除本机接收的 ${photos.size} 张照片。"
                     },
@@ -194,8 +211,8 @@ internal fun PhonePhotoScreen(
                             clearing = true
                             scope.launch {
                                 photos = withContext(Dispatchers.IO) {
-                                    PhonePhotoFiles.clear(context)
-                                    PhonePhotoFiles.photos(context)
+                                    PhonePhotoFiles.clear(context, ownerKey)
+                                    PhonePhotoFiles.photos(context, ownerKey)
                                 }
                                 nasBackup?.requestSave()
                                 clearing = false
@@ -215,7 +232,11 @@ internal fun PhonePhotoScreen(
             backFocus = backFocus,
             playFocus = playFocus,
             nasStatus = nasStatus,
-            onRetry = { nasBackup?.requestSave() },
+            onRetry = {
+                // 处理请求时重试按钮会收起，先把焦点交回仍可操作的按钮。
+                (if (hasPhotos) playFocus else backFocus).requestFocus()
+                nasBackup?.requestSave()
+            },
             onClose = ::closeOrReturn,
             onDisplay = {
                 stopReceiving()
@@ -284,21 +305,37 @@ private fun PhotoReception(
                     .border(1.dp, TvColor.Divider, shell).padding(TvDimen.SpaceM),
                 verticalArrangement = Arrangement.spacedBy(TvDimen.SpaceS),
             ) {
-                Text("本机接收 · ${photos.size} 张", color = TvColor.TextPrimary, fontSize = TvType.Body, fontWeight = FontWeight.Medium)
+                Text("电视已接收 · ${photos.size} 张", color = TvColor.TextPrimary, fontSize = TvType.Body, fontWeight = FontWeight.Medium)
                 if (nasStatus != null) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        val status = when {
-                            nasStatus.retryRequired -> "飞牛保存失败 · 待保存 ${nasStatus.pendingCount} 张"
-                            nasStatus.saving -> "正在保存到飞牛 · 剩余 ${nasStatus.pendingCount} 张"
-                            nasStatus.verificationCount > 0 -> "等待核对飞牛保存 · ${nasStatus.verificationCount} 张"
-                            nasStatus.savedCount > 0 -> "已保存到飞牛 · ${nasStatus.savedCount} 张"
-                            else -> "接收后自动保存原图到飞牛 NAS"
-                        }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(TvDimen.SpaceS),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val toSave = nasStatus.pendingCount - nasStatus.verificationCount
+                        val status = buildList {
+                            if (nasStatus.savedCount > 0) add("已入库 ${nasStatus.savedCount} 张")
+                            if (toSave > 0) {
+                                val label = when {
+                                    nasStatus.saving -> "正在保存"
+                                    nasStatus.retryRequired -> "保存待重试"
+                                    else -> "待保存"
+                                }
+                                add("$label $toSave 张")
+                            }
+                            if (nasStatus.verificationCount > 0) {
+                                val label = if (nasStatus.saving) "正在核对" else "待核对入库"
+                                add("$label ${nasStatus.verificationCount} 张")
+                            }
+                        }.joinToString(" · ").ifEmpty { "接收后自动把原图保存到飞牛" }
                         Text(status, modifier = Modifier.weight(1f),
-                            color = if (nasStatus.retryRequired) TvColor.Warn else TvColor.TextSecondary,
+                            color = if (!nasStatus.saving && (nasStatus.retryRequired || nasStatus.verificationCount > 0)) {
+                                TvColor.Warn
+                            } else {
+                                TvColor.TextSecondary
+                            },
                             fontSize = TvType.Caption)
                         if (!nasStatus.saving && (nasStatus.retryRequired || nasStatus.verificationCount > 0)) {
-                            TransferAction(if (nasStatus.retryRequired) "重试" else "核对", onClick = onRetry)
+                            TransferAction(if (nasStatus.retryRequired && toSave > 0) "重试" else "核对入库", onClick = onRetry)
                         }
                     }
                 }
@@ -324,8 +361,8 @@ private fun PhotoReception(
             }
         }
         Text(
-            if (nasStatus == null) "照片保存在电视本机。连接飞牛 NAS 后，新上传的照片可自动保存到 NAS。"
-            else "电视保留本机展示副本。离开页面后，当前上传链接会失效。",
+            if (nasStatus == null) "照片保存在电视本机。连接飞牛后，新上传的原图可自动入库。"
+            else "已接收的照片可立即在电视展示。离开页面后，当前上传链接会失效。",
             color = TvColor.TextSecondary,
             fontSize = TvType.Caption,
         )

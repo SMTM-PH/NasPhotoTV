@@ -5,6 +5,7 @@ import SwiftUI
 struct ConnectView: View {
 
     @ObservedObject var settings: AppSettings
+    let allowAutoReconnect: Bool
     var onConnected: (FnOsRepository) -> Void
 
     @State private var testedAccess: FnOsAccess?
@@ -12,7 +13,7 @@ struct ConnectView: View {
     @State private var testing = false
     @State private var message = ""
     @State private var isError = false
-    @State private var stats: FnOsStats?
+    @State private var verified = false
     @State private var twoFactorActive = false
     @State private var twoFactorCode = ""
     @State private var submittingCode = false
@@ -46,20 +47,27 @@ struct ConnectView: View {
                     Text(testing ? "连接中…" : "测试连接")
                         .font(.system(size: Tv.Font.body, weight: .semibold))
                         .padding(.horizontal, Tv.Dimen.spaceL)
-                        .padding(.vertical, 14)
+                        .padding(.vertical, Tv.Dimen.spaceS)
                         .background(Capsule().fill(Tv.Color.accent))
                         .foregroundColor(Tv.Color.bg)
                 }
-                .disabled(testing)
+                .buttonStyle(TvRemoteButtonStyle())
+                .focused($focusedId, equals: "test")
+                .tvFocus(focusedId == "test")
+                .disabled(testing || submittingCode)
 
                 Button(action: { Task { await connect() } }) {
                     Text("进入相册")
                         .font(.system(size: Tv.Font.body, weight: .semibold))
                         .padding(.horizontal, Tv.Dimen.spaceL)
-                        .padding(.vertical, 14)
+                        .padding(.vertical, Tv.Dimen.spaceS)
                         .background(Capsule().fill(Tv.Color.surfaceHigh))
                         .foregroundColor(Tv.Color.textPrimary)
                 }
+                .buttonStyle(TvRemoteButtonStyle())
+                .focused($focusedId, equals: "connect")
+                .tvFocus(focusedId == "connect")
+                .disabled(testing || submittingCode)
             }
             .padding(.top, Tv.Dimen.spaceXs)
 
@@ -75,20 +83,29 @@ struct ConnectView: View {
                     Text("两步验证：输入飞牛 App 上的 6 位动态码")
                         .font(.system(size: Tv.Font.body))
                         .foregroundColor(Tv.Color.textPrimary)
-                    TextField("000000", text: $twoFactorCode)
+                    TextField("6 位动态码", text: $twoFactorCode)
                         .font(.system(size: Tv.Font.body, weight: .semibold, design: .monospaced))
                         .frame(width: 200)
+                        .focused($focusedId, equals: "two-factor-code")
+                        .tvFocus(focusedId == "two-factor-code")
+                        .onChange(of: twoFactorCode) { _, value in
+                            twoFactorCode = String(value.filter { "0123456789".contains($0) }.prefix(6))
+                        }
                     Button(action: { Task { await submitCode() } }) {
                         Text(submittingCode ? "验证中…" : "验证")
                             .padding(.horizontal, Tv.Dimen.spaceL)
-                            .padding(.vertical, 12)
+                            .padding(.vertical, Tv.Dimen.spaceS)
                             .background(Capsule().fill(Tv.Color.accentAlt))
                             .foregroundColor(.white)
                     }
-                    .disabled(submittingCode)
+                    .buttonStyle(TvRemoteButtonStyle())
+                    .focused($focusedId, equals: "verify-code")
+                    .tvFocus(focusedId == "verify-code")
+                    .disabled(submittingCode || twoFactorCode.count != 6)
                 }
                 .padding(Tv.Dimen.spaceM)
                 .background(RoundedRectangle(cornerRadius: Tv.Dimen.radiusM).fill(Tv.Color.surfaceSoft))
+                .onAppear { focusedId = "two-factor-code" }
             }
 
             discoverySection
@@ -97,14 +114,13 @@ struct ConnectView: View {
         }
         .padding(Tv.Dimen.screenPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .task { await scan() }
         .task {
-            await scan()
-            // 自动重连：配置完整时直接测试并进入（设置页可开关，默认关）
-            if UserDefaults.standard.bool(forKey: "nas.autoReconnect"), settings.isConfigured {
-                await test()
-                if !isError && !twoFactorActive { await connect() }
-            }
+            if allowAutoReconnect, settings.autoReconnect, settings.isConfigured { await connect() }
         }
+        .onChange(of: settings.access) { _, _ in resetConnection() }
+        .onExitCommand(perform: twoFactorActive && !submittingCode ? cancelTwoFactor : nil)
+        .onDisappear { repository?.close() }
     }
 
     // MARK: - 局域网发现（对标 Android LanDiscoverySection）
@@ -202,6 +218,8 @@ struct ConnectView: View {
             TextField(placeholder, text: text)
                 .font(.system(size: Tv.Font.body))
                 .frame(width: width)
+                .focused($focusedId, equals: label)
+                .tvFocus(focusedId == label)
         }
     }
 
@@ -213,6 +231,8 @@ struct ConnectView: View {
             SecureField(placeholder, text: text)
                 .font(.system(size: Tv.Font.body))
                 .frame(width: width)
+                .focused($focusedId, equals: label)
+                .tvFocus(focusedId == label)
         }
     }
 
@@ -221,11 +241,18 @@ struct ConnectView: View {
     private func currentAccess() -> FnOsAccess { settings.access }
 
     private func test() async {
-        testing = true
-        isError = false
-        message = "正在连接 \(currentAccess().baseUrl) …"
-        defer { testing = false }
+        guard !testing, !submittingCode else { return }
         let access = currentAccess()
+        guard !access.baseUrl.isEmpty, !access.username.isEmpty, !access.password.isEmpty else {
+            isError = true
+            message = "请填写有效的 NAS 地址、账号和密码"
+            return
+        }
+        testing = true
+        verified = false
+        isError = false
+        message = "正在连接 \(access.baseUrl)…"
+        defer { testing = false }
         // 凭据变了就换新会话（旧 WebSocket 一并关闭）
         if repository == nil || testedAccess != access {
             repository?.close()
@@ -234,8 +261,10 @@ struct ConnectView: View {
         }
         guard let repository else { return }
         let result = await repository.probe()
+        guard self.repository === repository, currentAccess() == access, !Task.isCancelled else { return }
         if result.ok {
-            stats = result.stats
+            verified = true
+            twoFactorActive = false
             isError = false
             message = "连接成功（\(result.latencyMs)ms）· 照片 \(result.stats?.photoCount ?? 0) 张 / 视频 \(result.stats?.videoCount ?? 0) 个，按「进入相册」开始浏览"
         } else if result.twoFactor != nil {
@@ -243,47 +272,60 @@ struct ConnectView: View {
             isError = false
             message = "该账号已开启两步验证：请输入飞牛 App 上的 6 位动态码"
         } else {
-            stats = nil
+            twoFactorActive = false
             isError = true
             message = result.error ?? "连接失败"
         }
     }
 
     private func connect() async {
-        let access = currentAccess()
-        if repository == nil || testedAccess != access {
-            repository?.close()
-            repository = FnOsRepository(access: access)
-            testedAccess = access
-        }
-        guard let repository else { return }
-        // 直接进入：会话在加载图库时按需建立；两步验证未完成时首页会收到明确报错
-        let pending = await repository.hasPendingTwoFactor()
-        if pending {
+        guard !testing, !submittingCode else { return }
+        if twoFactorActive {
             isError = true
             message = "两步验证未完成：请先输入 6 位动态码"
+            focusedId = "two-factor-code"
             return
         }
-        onConnected(repository)
+        if !verified || testedAccess != currentAccess() { await test() }
+        guard verified, testedAccess == currentAccess(), let repository, !Task.isCancelled else { return }
         self.repository = nil
         testedAccess = nil
+        onConnected(repository)
     }
 
     private func submitCode() async {
-        guard let repository else { return }
+        guard let repository, !submittingCode, twoFactorCode.count == 6 else { return }
         submittingCode = true
         defer { submittingCode = false }
         do {
             try await repository.verifyTwoFactor(twoFactorCode)
+            guard self.repository === repository, testedAccess == currentAccess() else { return }
+            verified = true
             twoFactorActive = false
             isError = false
             message = "两步验证通过，按「进入相册」开始浏览"
-            if let stats = try? await repository.stats() {
-                self.stats = stats
-            }
+            focusedId = "connect"
         } catch {
+            guard self.repository === repository, testedAccess == currentAccess() else { return }
             isError = true
             message = FnOsApi.describe(error, access: currentAccess())
+            focusedId = "two-factor-code"
         }
+    }
+
+    private func cancelTwoFactor() {
+        resetConnection()
+        focusedId = "test"
+    }
+
+    private func resetConnection() {
+        repository?.close()
+        repository = nil
+        testedAccess = nil
+        verified = false
+        twoFactorActive = false
+        twoFactorCode = ""
+        isError = false
+        message = ""
     }
 }

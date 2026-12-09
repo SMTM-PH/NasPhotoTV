@@ -11,6 +11,7 @@ struct PhotoViewer: View {
     let items: [MediaItem]
     let initialIndex: Int
     var contextTitle: String = ""
+    var startSlideshow = false
     var onClose: () -> Void
 
     private enum Chip: Int, Hashable {
@@ -37,6 +38,7 @@ struct PhotoViewer: View {
     @State private var panY: CGFloat = 0
     @State private var panoramaOffset: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.nasTransport) private var transport
     @State private var slideshowPlaying = false
     @State private var preparedSlide: (index: Int, image: UIImage)?
     @State private var liveRequest = 0
@@ -67,7 +69,7 @@ struct PhotoViewer: View {
         }
         .onAppear {
             index = min(max(0, initialIndex), max(0, items.count - 1))
-            FavoritesStore.shared.load(accountId: settings.username)
+            slideshowPlaying = startSlideshow && !items.isEmpty
             showChrome()
         }
         .onChange(of: index) { _ in
@@ -114,7 +116,7 @@ struct PhotoViewer: View {
         .onExitCommand { onClose() }
         .onChange(of: liveRequest) { req in
             guard req > 0, let item = current, item.isLive, !item.liveUrl.isEmpty else { return }
-            liveModel.playOnce(item.liveUrl)
+            liveModel.playOnce(item.liveUrl, transport: transport)
         }
         .onChange(of: chromeNonce) { token in
             Task { @MainActor in
@@ -538,9 +540,9 @@ struct PhotoViewer: View {
             if photos.count == 1, target == index { return }
             let item = items[target]
             async let interval: Void = Task.sleep(for: .seconds(settings.playback.photoIntervalSec))
-            var decoded = await MediaImageLoader.image(at: item.url)
+            var decoded = await MediaImageLoader.image(at: item.url, transport: transport)
             if decoded == nil, item.thumbnailUrl != item.url {
-                decoded = await MediaImageLoader.image(at: item.thumbnailUrl)
+                decoded = await MediaImageLoader.image(at: item.thumbnailUrl, transport: transport)
             }
             guard (try? await interval) != nil, !Task.isCancelled, slideshowPlaying else { return }
             if let decoded {
@@ -601,14 +603,16 @@ final class LiveVideoModel: ObservableObject {
     private var preparedUrl = ""
     private var currentItem: AVPlayerItem?
 
-    func playOnce(_ urlString: String) {
-        guard let url = URL(string: urlString), !urlString.isEmpty else { return }
+    func playOnce(_ urlString: String, transport: FnOsTransport?) {
+        guard let transport, let token = transport.token,
+              let url = URL(string: urlString), !urlString.isEmpty else { return }
         if preparedUrl != urlString || currentItem == nil {
             tearDownItem()
             preparedUrl = urlString
-            var options: [String: Any] = [:]
-            if let token = FnOsTransport.shared.token {
-                options["AVURLAssetHTTPHeaderFieldsKey"] = ["AccessToken": token]
+            var options: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": ["AccessToken": token]]
+            let cookies = transport.cookies(for: url)
+            if !cookies.isEmpty {
+                options["AVURLAssetHTTPCookiesKey"] = cookies
             }
             let asset = AVURLAsset(url: url, options: options)
             let item = AVPlayerItem(asset: asset)

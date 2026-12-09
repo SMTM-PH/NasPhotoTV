@@ -33,6 +33,7 @@ import com.nasphoto.tv.data.model.NasAccount
 import com.nasphoto.tv.data.FavoritesStore
 import com.nasphoto.tv.data.SettingsStore
 import com.nasphoto.tv.data.model.Album
+import com.nasphoto.tv.data.model.AlbumType
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
 import com.nasphoto.tv.data.model.Person
@@ -52,10 +53,11 @@ import com.nasphoto.tv.ui.transfer.PhonePhotoScreen
 import com.nasphoto.tv.ui.video.VideoPlayerScreen
 import com.nasphoto.tv.ui.viewer.PhotoViewerScreen
 import java.time.LocalDate
+import java.time.LocalTime
 
 /**
  * Debug-only offline review of the real Compose screens with clearly named sample data.
- * No repository, NAS credentials, discovery, settings restore or settings persist runs here.
+ * Settings use a separate preview preference namespace.
  * Launch with optional `--ei tab 2` or `--es screen settings|accounts|viewer|screensaver|art-album`.
  */
 class DesignPreviewActivity : ComponentActivity() {
@@ -70,7 +72,14 @@ class DesignPreviewActivity : ComponentActivity() {
         // Favorites/pinning from this preview must never write to the user's normal storage.
         AppContextHolder.context = PreviewStorageContext(applicationContext)
         FavoritesStore.load("design-preview")
+        val promotion = intent.getBooleanExtra("promotion", false)
+        val galleryLayout = promotion || intent.getBooleanExtra("gallery-layout", false)
+        val savedColumns = if (galleryLayout) {
+            SettingsStore.restore()
+            SettingsStore.galleryColumns
+        } else null
         SettingsStore.reset()
+        savedColumns?.let(SettingsStore::updateGalleryColumns)
         SettingsStore.updateNas { it.copy(name = "示例 NAS", host = "",
             accounts = listOf(NasAccount(id = "design-preview", username = "preview", label = "设计预览"),
                 NasAccount(id = "design-other", username = "other")), activeAccountId = "design-preview") }
@@ -81,7 +90,9 @@ class DesignPreviewActivity : ComponentActivity() {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
-        val baseSample = previewLibrary(intent.getIntExtra("tab", 0))
+        val previewDate = if (promotion || intent.getBooleanExtra("family-review", false)) LocalDate.now()
+            else LocalDate.of(2026, 11, 4)
+        val baseSample = previewLibrary(intent.getIntExtra("tab", 0), previewDate, galleryLayout, promotion)
         val emptyAlbum = Album("design-empty", "空的展示相册", "", 0)
         val sample = baseSample.copy(ownerAccountId = "design-preview",
             albums = baseSample.albums + emptyAlbum,
@@ -131,8 +142,9 @@ class DesignPreviewActivity : ComponentActivity() {
                 }
                 // 离线方向测试：`--ez video-preview true`。用 res/raw 里一段
                 // 上红下蓝的短片验证 TextureView + 手动旋转是否真的把画面转过来。
+                val videoError = intent.getBooleanExtra("video-error", false)
                 var videoPreview by remember {
-                    mutableStateOf(intent.getBooleanExtra("video-preview", false))
+                    mutableStateOf(videoError || intent.getBooleanExtra("video-preview", false))
                 }
                 BackHandler(enabled = viewer == null && !videoPreview && route != AppRoute.Library) {
                     route = AppRoute.Library
@@ -140,18 +152,26 @@ class DesignPreviewActivity : ComponentActivity() {
                 Box(Modifier.fillMaxSize().background(TvColor.Bg)) {
                     val activeViewer = viewer
                     if (videoPreview) {
+                        val video = MediaItem(
+                            id = "direction-test",
+                            title = "方向测试片（上红下蓝）",
+                            type = MediaType.VIDEO,
+                            url = "android.resource://com.nasphoto.tv/raw/test_video",
+                            thumbnailUrl = "",
+                            resolution = "640x360",
+                            durationMs = 3000L,
+                        )
+                        val playlist = if (videoError) {
+                            listOf(video.copy(
+                                id = "missing-test-video",
+                                title = "无法读取的测试片",
+                                url = "android.resource://com.nasphoto.tv/raw/missing_test_video",
+                            ), video)
+                        } else {
+                            listOf(video)
+                        }
                         VideoPlayerScreen(
-                            items = listOf(
-                                MediaItem(
-                                    id = "direction-test",
-                                    title = "方向测试片（上红下蓝）",
-                                    type = MediaType.VIDEO,
-                                    url = "android.resource://com.nasphoto.tv/raw/test_video",
-                                    thumbnailUrl = "",
-                                    resolution = "640x360",
-                                    durationMs = 3000L,
-                                ),
-                            ),
+                            items = playlist,
                             initialIndex = 0,
                             contextTitle = "离线方向测试",
                             settings = SettingsStore.playback,
@@ -224,7 +244,7 @@ private class PreviewStorageContext(base: Context) : ContextWrapper(base) {
         baseContext.getSharedPreferences("design_preview_$name", mode)
 }
 
-private fun previewLibrary(tab: Int): LibraryState {
+private fun previewLibrary(tab: Int, date: LocalDate, galleryLayout: Boolean, promotion: Boolean): LibraryState {
     val scenes = listOf(
         "wall_ocean" to "蓝色海岸",
         "wall_forest" to "山野漫游",
@@ -240,11 +260,13 @@ private fun previewLibrary(tab: Int): LibraryState {
             title = title,
             type = MediaType.PHOTO,
             url = resource(file),
-            dateTaken = when (index) {
-                4 -> LocalDate.of(2025, 11, 4)
-                5 -> LocalDate.of(2024, 11, 4)
-                else -> LocalDate.of(2026, 11, 4).minusDays(index.toLong() * 18)
+            dateTaken = when {
+                (!galleryLayout || promotion) && index == 4 -> date.minusYears(1).minusDays(if (promotion) 1 else 0)
+                (!galleryLayout || promotion) && index == 5 -> date.minusYears(2)
+                galleryLayout -> date
+                else -> date.minusDays(index.toLong() * 18)
             },
+            captureTime = if (galleryLayout) LocalTime.of((7 + index * 5) % 24, 0) else null,
             sizeBytes = 4_200_000L + index * 100_000,
             resolution = "3840x2160",
             albumId = "design-album-${index % 4}",
@@ -252,7 +274,7 @@ private fun previewLibrary(tab: Int): LibraryState {
             extension = "JPG",
         )
     }
-    // 覆盖 2000–2017：用于离线验证「图库年份分桶」不再只显示最近几年。
+    // 覆盖较早日期以验证连续滚动和查找结果。
     val oldItems = listOf(2000, 2005, 2010, 2017).mapIndexed { index, year ->
         MediaItem(
             id = "design-old-$year",
@@ -265,7 +287,17 @@ private fun previewLibrary(tab: Int): LibraryState {
             extension = "JPG",
         )
     }
-    val allItems = items + oldItems
+    val formatExamples = if (promotion) listOf(
+        items[0].copy(id = "promotion-raw", extension = "DNG", title = "海岸原片"),
+        items[1].copy(id = "promotion-live", isLive = true, title = "森林实况"),
+        items[2].copy(id = "promotion-screenshot", title = "Screenshot_20261209"),
+        items[3].copy(id = "promotion-panorama", resolution = "4800x2400", title = "湖山全景"),
+        items[5].copy(
+            id = "promotion-video", type = MediaType.VIDEO, title = "湖畔视频",
+            url = "android.resource://com.nasphoto.tv/raw/test_video", durationMs = 3000,
+        ),
+    ) else emptyList()
+    val allItems = items + oldItems + formatExamples
     val albumNames = listOf("山海之间", "山野漫游", "日落收藏", "一起的时光")
     val albums = albumNames.mapIndexed { index, title ->
         Album(
@@ -291,6 +323,21 @@ private fun previewLibrary(tab: Int): LibraryState {
         Album("folder:1-3-1", "夏天", items[5].url, 42,
             subtitle = "/vol1/1000/Photos/DJI_001/夏天", parentId = "folder:1-3", depth = 2),
     )
+    val smartAlbums = if (galleryLayout) {
+        val labels = listOf("天空", "海滩", "日落", "湖泊", "山川", "树林", "田野", "星空")
+        labels.mapIndexed { index, title ->
+            Album(
+                id = "design-category-$index",
+                name = title,
+                coverUrl = items[index % items.size].url,
+                itemCount = 6,
+                type = AlbumType.SMART_CATEGORY,
+                isSmart = true,
+            )
+        }
+    } else {
+        emptyList()
+    }
     return LibraryState(
         recent = allItems,
         albums = albums,
@@ -300,6 +347,7 @@ private fun previewLibrary(tab: Int): LibraryState {
         isOnline = true,
         accountName = "设计预览",
         folders = folders,
+        smartAlbums = smartAlbums,
         people = listOf(
             Person("design-person-1", "示例人物 A", itemCount = 6),
             Person("design-person-2", "示例人物 B", itemCount = 6),

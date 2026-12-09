@@ -65,7 +65,7 @@ enum class SettingsKey(
     ACC_ADD(SettingsGroup.ACCOUNTS, "添加账号", "同一台 NAS 再加一个飞牛账号，填完账号密码即可"),
     ACC_REMOVE(SettingsGroup.ACCOUNTS, "删除当前账号", "至少保留一个账号；删除后回到第一个账号"),
 
-    SS_DISPLAY_ALBUMS(SettingsGroup.SCREENSAVER, "客厅展示相册", "用于首页回忆和屏保；按确认逐相册选择"),
+    SS_DISPLAY_ALBUMS(SettingsGroup.SCREENSAVER, "客厅展示相册", "确认后逐相册选择照片屏保可展示的照片"),
     SS_ENABLED(SettingsGroup.SCREENSAVER, "屏保", "关闭后空闲也不再进入待机显示"),
     SS_IDLE(SettingsGroup.SCREENSAVER, "静止后进入", "多久没有操作就进入屏保"),
     SS_MODE(SettingsGroup.SCREENSAVER, "屏保画面", "按 ← → 切换时钟待机、纯照片和照片墙"),

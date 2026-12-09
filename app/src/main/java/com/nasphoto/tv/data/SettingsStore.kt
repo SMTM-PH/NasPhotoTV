@@ -6,6 +6,7 @@
 package com.nasphoto.tv.data
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.nasphoto.tv.data.fn.NasAddressParser
@@ -40,6 +41,9 @@ import com.nasphoto.tv.ui.theme.TvAppearance
 object SettingsStore {
 
     // ---------- 默认值 ----------
+    private const val DEFAULT_GALLERY_COLUMNS = 4
+    private const val GALLERY_COLUMNS_KEY = "gallery_columns"
+    val galleryColumnOptions: IntRange = 2..6
     val defaultScreensaver = ScreensaverSettings()
     val defaultPlayback = PlaybackSettings()
     val defaultNas: NasConnection = NasConnection()
@@ -90,6 +94,9 @@ object SettingsStore {
     var appearance: TvAppearance by mutableStateOf(TvAppearance.DEFAULT)
         private set
 
+    var galleryColumns: Int by mutableIntStateOf(DEFAULT_GALLERY_COLUMNS)
+        private set
+
     // ---------- 写入口 ----------
 
     fun updateScreensaver(transform: (ScreensaverSettings) -> ScreensaverSettings) {
@@ -113,6 +120,11 @@ object SettingsStore {
     /** 显式指定（遥控器走 [cycleAppearance]；这里给未来的系统主题联动留入口）。 */
     fun setAppearanceMode(value: TvAppearance) {
         appearance = value
+    }
+
+    fun updateGalleryColumns(columns: Int) {
+        galleryColumns = columns.coerceIn(galleryColumnOptions)
+        prefs()?.edit()?.putInt(GALLERY_COLUMNS_KEY, galleryColumns)?.apply()
     }
 
     /** 遥控器 ← → 循环：跟随系统 → 浅色 → 深色 → 跟随系统。 */
@@ -229,6 +241,7 @@ object SettingsStore {
         nasLatencyMs = null
         update = UpdateSettings()
         appearance = TvAppearance.DEFAULT
+        updateGalleryColumns(DEFAULT_GALLERY_COLUMNS)
     }
 
     // ---------- 「下一档」便捷方法（设置页遥控器一键切换） ----------
@@ -403,6 +416,7 @@ object SettingsStore {
         }.toMap()
         // 外观偏好独立于其它设置；即使没有 NAS 存档也要先读回来。
         appearance = TvAppearance.fromStored(p.getString(TvAppearance.PREF_KEY, null))
+        galleryColumns = p.getInt(GALLERY_COLUMNS_KEY, DEFAULT_GALLERY_COLUMNS).coerceIn(galleryColumnOptions)
         if (!p.contains("ss_idle") && !p.contains("nas_host")) return
         val restoredAccounts = restoreAccounts(p)
         val storedActive = p.getString("nas_active", "") ?: ""

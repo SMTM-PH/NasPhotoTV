@@ -14,6 +14,7 @@ struct ScreensaverView: View {
     @State private var outgoingPhoto: (index: Int, image: UIImage)?
     @State private var now = Date()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.nasTransport) private var transport
 
     private let clockTimer: Publishers.Autoconnect<Timer.TimerPublisher>
     init(photos: [MediaItem], settings: AppSettings, onExit: @escaping () -> Void) {
@@ -117,7 +118,7 @@ struct ScreensaverView: View {
             let item = photos[candidate]
             let seconds = displayedPhoto == nil ? 0 : interval
             async let delay: Void = Task.sleep(for: .seconds(seconds))
-            let decoded = await MediaImageLoader.image(at: item.thumbnailUrl)
+            let decoded = await MediaImageLoader.image(at: item.thumbnailUrl, transport: transport)
             guard (try? await delay) != nil, !Task.isCancelled else { return }
             if let decoded, candidate != displayedPhoto?.index {
                 let photo = (index: candidate, image: decoded)

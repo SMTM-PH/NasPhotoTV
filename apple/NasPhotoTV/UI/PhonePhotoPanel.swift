@@ -43,6 +43,8 @@ struct PhonePhotoPanel: View {
                     }
                     Text(model.status)
                         .font(.system(size: Tv.Font.section, weight: .semibold))
+                        .foregroundStyle(model.statusIsError ? Tv.Color.danger : Tv.Color.textPrimary)
+                        .accessibilityAddTraits(.updatesFrequently)
                 }
                 Spacer()
             }
@@ -77,13 +79,14 @@ struct PhonePhotoPanel: View {
 private final class PhotoTransferModel: ObservableObject {
     @Published private(set) var urls: [String] = []
     @Published private(set) var status = "等待手机上传"
+    @Published private(set) var statusIsError = false
     @Published private(set) var latest: UIImage?
     @Published private(set) var saving = false
     private(set) var saved = 0
     private var active = false
     private let repository: FnOsRepository
     private lazy var server = LocalUploadServer { [weak self] data in
-        guard let self, self.active else { return (410, "电视上的传图页面已关闭") }
+        guard let self, self.active, self.repository.isActive else { return (410, "电视上的传图页面已关闭") }
         return await self.receive(data)
     }
 
@@ -101,24 +104,34 @@ private final class PhotoTransferModel: ObservableObject {
 
     private func receive(_ data: Data) async -> (Int, String) {
         saving = true
+        statusIsError = false
+        status = "电视已接收，正在检查照片…"
         defer { saving = false }
         let photo: PhonePhoto
         do {
             photo = try await Task.detached(priority: .userInitiated) { try PhonePhoto(data: data) }.value
         } catch {
-            return (415, error.localizedDescription)
+            statusIsError = true
+            status = error.localizedDescription
+            return (415, status)
         }
-        guard active else { return (410, "电视上的传图页面已关闭") }
+        guard active, repository.isActive else { return (410, "电视上的传图页面已关闭") }
         status = "正在保存到飞牛 NAS…"
         do {
             try await repository.savePhonePhoto(photo)
+            guard active, repository.isActive else { return (410, "电视上的传图页面已关闭") }
             saved += 1
             latest = UIImage(cgImage: photo.thumbnail)
             status = "已保存到飞牛 · \(saved) 张"
             return (200, status)
         } catch {
-            status = FnOsApi.describe(error, access: repository.access)
-            return (error is FnOsPhotoImportUncertain ? 409 : 502, status)
+            statusIsError = true
+            if error is FnOsPhotoImportUncertain {
+                status = "入库待核对 · 请先在飞牛相册检查原图，再决定是否重传"
+                return (409, status)
+            }
+            status = "保存失败 · \(FnOsApi.describe(error, access: repository.access))"
+            return (502, status)
         }
     }
 }

@@ -6,6 +6,7 @@
 package com.nasphoto.tv.data.model
 
 import java.time.LocalDate
+import java.time.LocalTime
 import kotlin.math.abs
 
 /**
@@ -45,6 +46,8 @@ data class MediaItem(
     /** NAS 上的完整文件路径；文件夹卡片的封面可按目录前缀从这里兜底 */
     val filePath: String = "",
     val location: PhotoLocation? = null,
+    /** NAS 未提供可靠的时分秒时保留空值。 */
+    val captureTime: LocalTime? = null,
 )
 
 data class PhotoLocation(

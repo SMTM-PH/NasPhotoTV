@@ -4,6 +4,7 @@ struct ScreensaverPhotoWall: View {
     let photos: [MediaItem]
     let interval: Int
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.nasTransport) private var transport
     @State private var page = 0
     @State private var images: [UIImage] = []
 
@@ -33,7 +34,9 @@ struct ScreensaverPhotoWall: View {
                 var next: [UIImage] = []
                 for index in 0..<count {
                     let photo = photos[(start + index) % photos.count]
-                    if let image = await MediaImageLoader.image(at: photo.thumbnailUrl) { next.append(image) }
+                    if let image = await MediaImageLoader.image(at: photo.thumbnailUrl, transport: transport) {
+                        next.append(image)
+                    }
                 }
                 guard !Task.isCancelled else { return }
                 if !next.isEmpty {

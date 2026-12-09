@@ -81,6 +81,8 @@ fun PeopleTab(
      * 空间查找可能落到账号胶囊或图标按钮上，遥控器体验会"飘"。
      */
     onUpToTopBar: () -> Unit = {},
+    error: String? = null,
+    onRetry: () -> Unit = {},
 ) {
     // 一排放得下 6 张（1920 - 两侧 ScreenPadding 的可用宽度刚好），超过就换 6 列网格：
     // 人物多的 NAS 一屏能扫完，而不是把遥控器右键按到底。
@@ -99,10 +101,14 @@ fun PeopleTab(
         initialFirstVisibleItemIndex = (safeRestore / columns) * columns,
     )
     val requesters = remember { mutableListOf<FocusRequester>() }
+    val retryRequester = remember { FocusRequester() }
     var focusedIndex by remember(useRow) { mutableIntStateOf(safeRestore) }
+    val failure = error?.takeIf { peopleLoaded }
+    val onUp: () -> Unit = { if (failure != null) retryRequester.requestFocus() else onUpToTopBar() }
 
     ConsumeBlockRequest(contentFocus, BLOCK_CONTENT, blockFallback = {
         people.getOrNull(focusedIndex)?.let { requesterAt(requesters, focusedIndex) }
+            ?: retryRequester.takeIf { failure != null }
     })
 
     LaunchedEffect(focusedIndex, useRow) {
@@ -112,12 +118,19 @@ fun PeopleTab(
     Column(Modifier.fillMaxSize()) {
         SectionHeader(
             title = "人物",
-            trailing = if (people.isEmpty()) "" else "${people.size} 位",
+            trailing = if (!peopleLoaded) "正在读取…" else if (people.isEmpty()) "" else "${people.size} 位",
             modifier = Modifier.padding(horizontal = TvDimen.ScreenPadding, vertical = TvDimen.SpaceM),
+        )
+        if (failure != null) LibraryRetryNotice(
+            message = failure,
+            focusRequester = retryRequester,
+            onRetry = { onUpToTopBar(); onRetry() },
+            onUp = onUpToTopBar,
+            onDown = if (people.isNotEmpty()) ({ contentFocus.requestBlock(BLOCK_CONTENT) }) else null,
         )
         when {
             // 还在读人脸结果：给进度而不是空态，避免误判「没开 AI 相册」
-            !peopleLoaded -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            !peopleLoaded && people.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = TvColor.Accent)
                     Spacer(Modifier.height(TvDimen.SpaceM))
@@ -127,8 +140,8 @@ fun PeopleTab(
 
             people.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 EmptyState(
-                    title = "还没有人物",
-                    subtitle = "人物分类需要 NAS 开启「AI 相册 / 人脸识别」并完成识别，开启后这里会按人物列出照片",
+                    title = if (failure == null) "还没有人物" else "暂时无法读取人物",
+                    subtitle = if (failure == null) "请在飞牛相册中开启人脸识别" else "",
                     icon = Icons.Outlined.Person,
                 )
             }
@@ -150,7 +163,7 @@ fun PeopleTab(
                                 onFocusPerson(index)
                             }
                         },
-                        onUp = onUpToTopBar,
+                        onUp = onUp,
                         modifier = Modifier.width(PERSON_CARD_W.dp),
                     )
                 }
@@ -176,7 +189,7 @@ fun PeopleTab(
                             }
                         },
                         // 只有第一排显式上顶栏，其余交给 Compose 做"上一排同列"
-                        onUp = if (index < columns) onUpToTopBar else null,
+                        onUp = if (index < columns) onUp else null,
                         // 网格里宽度交给格子，固定 260 会在 282 的格子里靠左留一条缝
                         modifier = Modifier.fillMaxWidth(),
                     )

@@ -26,11 +26,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import com.nasphoto.tv.data.AppContextHolder
@@ -91,8 +87,7 @@ fun NasPhotoTvApp() {
     NasPhotoTvTheme(appearance = SettingsStore.appearance) {
         var route by remember { mutableStateOf<AppRoute>(AppRoute.Library) }
         var setupDraft by remember { mutableStateOf<NasConnection?>(null) }
-        var viewer by remember { mutableStateOf<ViewerRequest?>(null) }
-        var player by remember { mutableStateOf<PlayerRequest?>(null) }
+        var openDisplayAlbumsFromLibrary by remember { mutableStateOf(false) }
 
         val screensaverSettings = SettingsStore.screensaver
         val playbackSettings = SettingsStore.playback
@@ -104,9 +99,11 @@ fun NasPhotoTvApp() {
         ) {
             nas.mediaIdentityKey()
         }
+        var viewer by remember(identityKey) { mutableStateOf<ViewerRequest?>(null) }
+        var player by remember(identityKey) { mutableStateOf<PlayerRequest?>(null) }
 
         var lastInteractionMs by remember { mutableStateOf(System.currentTimeMillis()) }
-        var screensaverVisible by remember { mutableStateOf(false) }
+        var screensaverVisible by remember(identityKey) { mutableStateOf(false) }
         var refreshToken by remember { mutableIntStateOf(0) }
         val uiScope = rememberCoroutineScope()
         // Reset during composition, before effects run: the previous identity is never Ready for a new one.
@@ -165,7 +162,6 @@ fun NasPhotoTvApp() {
         LaunchedEffect(identityKey) {
             val switched = (previousIdentityKey != null && previousIdentityKey != identityKey) ||
                 (MediaCache.ownerAccountId.isNotBlank() && MediaCache.ownerIdentityKey != identityKey)
-            previousIdentityKey = identityKey
             // 首次进入只加载该账号的星标，不做破坏性清理（冷启动没有旧数据可清）
             if (switched) {
                 MediaCache.clear()
@@ -173,15 +169,47 @@ fun NasPhotoTvApp() {
                 // token 是全局单例，仓库 close() 不会带走它：不清的话新账号登录前
                 // 图片请求会带着旧账号的 token 打到 NAS 上
                 FnOsTransport.token = null
-                viewer = null
-                player = null
-                screensaverVisible = false
+                previousIdentityKey?.let(libraryStateHolder::removeState)
             }
-            FavoritesStore.load(activeAccountId)
+            previousIdentityKey = identityKey
+            FavoritesStore.load(activeAccountId, photoOwnerKey)
         }
 
         var libraryStats by remember(identityKey) { mutableStateOf<FnOsStats?>(null) }
         var libraryOpened by remember(identityKey) { mutableStateOf(false) }
+        var hasAuthenticated by remember(identityKey) { mutableStateOf(false) }
+
+        fun publishLibrary(update: (LibraryState) -> LibraryState) {
+            if (SettingsStore.nas.mediaIdentityKey() != identityKey) return
+            val current = (loadState as? LibraryLoad.Ready)?.library ?: connectingLibrary(nas)
+            loadState = LibraryLoad.Ready(update(current))
+        }
+
+        fun showConnectionError(message: String) {
+            if (SettingsStore.nas.mediaIdentityKey() != identityKey) return
+            SettingsStore.updateNas { it.copy(connected = false) }
+            if (hasAuthenticated) {
+                publishLibrary {
+                    it.copy(
+                        isOnline = false,
+                        isConnecting = false,
+                        timelineLoading = false,
+                        timelineError = message,
+                        albumsLoaded = true,
+                        albumsError = message,
+                        peopleLoaded = true,
+                        peopleError = message,
+                        smartAlbumsLoaded = true,
+                        smartAlbumsError = message,
+                        foldersLoaded = true,
+                        foldersError = message,
+                    )
+                }
+            } else {
+                loadState = LibraryLoad.Error(message)
+            }
+        }
+
         val canLoadLibrary = libraryOpened || route == AppRoute.Library
         LaunchedEffect(identityKey, repository, refreshToken, canLoadLibrary) {
             if (!canLoadLibrary) return@LaunchedEffect
@@ -192,20 +220,29 @@ fun NasPhotoTvApp() {
                 loadState = LibraryLoad.NeedsSetup
                 return@LaunchedEffect
             }
-            fun publish(update: (LibraryState) -> LibraryState) {
-                if (SettingsStore.nas.mediaIdentityKey() != identityKey) return
-                val current = (loadState as? LibraryLoad.Ready)?.library ?: connectingLibrary(nas)
-                loadState = LibraryLoad.Ready(update(current))
+            publishLibrary {
+                it.copy(
+                    isConnecting = true,
+                    timelineLoading = true,
+                    timelineError = null,
+                    albumsLoaded = false,
+                    albumsError = null,
+                    peopleLoaded = false,
+                    peopleError = null,
+                    smartAlbumsLoaded = false,
+                    smartAlbumsError = null,
+                    foldersLoaded = false,
+                    foldersError = null,
+                )
             }
-
-            publish { it.copy(isConnecting = true, timelineLoading = true, timelineError = null) }
             try {
                 repository.authenticate()
                 currentCoroutineContext().ensureActive()
                 if (SettingsStore.nas.mediaIdentityKey() != identityKey) return@LaunchedEffect
+                hasAuthenticated = true
                 SettingsStore.updateNas { it.copy(connected = true) }
                 startupTwoFactor = null
-                publish { it.copy(
+                publishLibrary { it.copy(
                     isOnline = true,
                     isConnecting = false,
                 ) }
@@ -214,24 +251,24 @@ fun NasPhotoTvApp() {
                     launch {
                         val smart = libraryRequest { repository.getSmartAlbums() }
                         currentCoroutineContext().ensureActive()
-                        publish { it.copy(
-                            smartAlbums = smart.orEmpty(),
+                        publishLibrary { it.copy(
+                            smartAlbums = smart ?: it.smartAlbums,
                             smartAlbumsLoaded = true,
-                            smartAlbumsError = if (smart == null) "智能分类暂时无法读取 · 请刷新后重试" else null,
+                            smartAlbumsError = if (smart == null) "暂时无法读取智能分类" else null,
                         ) }
                     }
                     launch {
                         if ((loadState as? LibraryLoad.Ready)?.library?.recent.isNullOrEmpty()) {
                             val preview = libraryRequest { repository.getRecentPreview(48) }
                             currentCoroutineContext().ensureActive()
-                            if (preview != null) publish { it.copy(recent = preview) }
+                            if (preview != null) publishLibrary { it.copy(recent = preview) }
                         }
                         val recent = libraryRequest { repository.getRecent(FULL_LIBRARY_LIMIT) }
                         currentCoroutineContext().ensureActive()
-                        publish { it.copy(
+                        publishLibrary { it.copy(
                             recent = recent ?: it.recent,
                             timelineLoading = false,
-                            timelineError = if (recent == null) "完整图库读取失败 · 可在设置中刷新媒体库" else null,
+                            timelineError = if (recent == null) "暂时无法读取完整图库" else null,
                         ) }
                     }
                     launch {
@@ -242,21 +279,25 @@ fun NasPhotoTvApp() {
                     launch {
                         val albums = libraryRequest { repository.getAlbums() }
                         currentCoroutineContext().ensureActive()
-                        publish { it.copy(albums = albums ?: it.albums, albumsLoaded = true,
-                            albumsError = if (albums == null) "相册读取失败 · 可在设置中刷新媒体库" else null) }
+                        publishLibrary { it.copy(albums = albums ?: it.albums, albumsLoaded = true,
+                            albumsError = if (albums == null) "暂时无法读取相册" else null) }
                     }
                     launch {
-                        val people = libraryRequest { repository.getPeople() }.orEmpty()
+                        val people = libraryRequest { repository.getPeople() }
                         currentCoroutineContext().ensureActive()
-                        publish { it.copy(people = people, peopleLoaded = true) }
+                        publishLibrary { it.copy(
+                            people = people ?: it.people,
+                            peopleLoaded = true,
+                            peopleError = if (people == null) "暂时无法读取人物" else null,
+                        ) }
                     }
                     launch {
                         val folders = libraryRequest { repository.getFolders().map(::folderAlbum) }
                         currentCoroutineContext().ensureActive()
-                        publish { it.copy(
-                            folders = folders.orEmpty(),
+                        publishLibrary { it.copy(
+                            folders = folders ?: it.folders,
                             foldersLoaded = true,
-                            foldersError = if (folders == null) "请检查飞牛相册的目录权限和网络连接，在设置中刷新后重试" else null,
+                            foldersError = if (folders == null) "请检查目录权限和网络连接" else null,
                         ) }
                     }
                 }
@@ -264,11 +305,10 @@ fun NasPhotoTvApp() {
                 if (SettingsStore.nas.mediaIdentityKey() != identityKey) return@LaunchedEffect
                 // 密码已通过，只差动态码：WebSocket 由仓库里的 FnOsApi 继续持有
                 startupTwoFactor = StartupTwoFactor(challenge = e.challenge)
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                if (SettingsStore.nas.mediaIdentityKey() != identityKey) return@LaunchedEffect
-                SettingsStore.updateNas { it.copy(connected = false) }
-                loadState = LibraryLoad.Error(t.message ?: "无法连接 NAS")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                showConnectionError(error.message ?: "无法连接 NAS")
             }
         }
 
@@ -293,33 +333,63 @@ fun NasPhotoTvApp() {
                 ownerIdentityKey = identityKey,
             )
         }
-        val displayAlbumIds = currentLibrary?.albums?.map { it.id }?.toSet().orEmpty()
-        LaunchedEffect(approvedDisplayIds, displayAlbumIds, repository, refreshToken) {
+        val validDisplayAlbumIds = remember(currentLibrary?.albums, approvedDisplayIds) {
+            currentLibrary?.albums.orEmpty().map { it.id }.filter { it in approvedDisplayIds }.toSet()
+        }
+        val canLoadDisplayAlbums = currentLibrary?.let { it.isOnline && it.albumsLoaded && it.albumsError == null } == true
+        var displayAlbumResult by remember(identityKey) { mutableStateOf<DisplayAlbumResult?>(null) }
+        LaunchedEffect(canLoadDisplayAlbums, validDisplayAlbumIds, repository, refreshToken) {
+            if (!canLoadDisplayAlbums) return@LaunchedEffect
             val repo = repository ?: return@LaunchedEffect
             val fetched = coroutineScope {
-                approvedDisplayIds.intersect(displayAlbumIds).map { id ->
-                    async { id to libraryRequest { repo.getMedia(id) }.orEmpty() }
+                validDisplayAlbumIds.map { id ->
+                    async { id to libraryRequest { repo.refreshAlbumMedia(id) } }
                 }.awaitAll().toMap()
             }
             currentCoroutineContext().ensureActive()
             if (SettingsStore.nas.mediaIdentityKey() != identityKey) return@LaunchedEffect
-            val current = loadState as? LibraryLoad.Ready ?: return@LaunchedEffect
-            loadState = current.copy(library = current.library.copy(mediaByAlbum = fetched))
+            val readable = fetched.mapNotNull { (id, items) -> items?.let { id to it } }.toMap()
+            publishLibrary { it.copy(mediaByAlbum = readable) }
+            displayAlbumResult = DisplayAlbumResult(validDisplayAlbumIds, refreshToken, readable.size < fetched.size)
         }
 
         // 客厅照片严格来自当前账号明确授权的相册；空、失效、切账号均不回退。
-        val approvedIds = SettingsStore.displayAlbumIds
-        val readyLibrary = (loadState as? LibraryLoad.Ready)?.library
-        val scopedSaverPhotos = remember(readyLibrary, approvedIds, identityKey, screensaverSettings.albumId, screensaverSettings.photoSource) {
-            if (readyLibrary == null || readyLibrary.ownerAccountId != nas.activeAccountId) emptyList()
-            else {
-                val ids = if (screensaverSettings.photoSource == ScreensaverSettings.PhotoSource.ALBUM)
-                    setOf(screensaverSettings.albumId).intersect(approvedIds) else approvedIds
-                displayPhotos(readyLibrary.albums, readyLibrary.mediaByAlbum, ids)
-            }
+        val familyReviewPhotos = remember(currentLibrary?.albums, currentLibrary?.mediaByAlbum, validDisplayAlbumIds) {
+            displayPhotos(currentLibrary?.albums.orEmpty(), currentLibrary?.mediaByAlbum.orEmpty(), validDisplayAlbumIds)
         }
+        val familyReviewPhotoIds = remember(familyReviewPhotos) { familyReviewPhotos.map { it.id }.toSet() }
+        val completedDisplayLoad = displayAlbumResult?.takeIf {
+            it.albumIds == validDisplayAlbumIds && it.revision == refreshToken
+        }
+        val familyReviewLoading = approvedDisplayIds.isNotEmpty() && (
+            currentLibrary?.albumsLoaded == false || (validDisplayAlbumIds.isNotEmpty() &&
+                canLoadDisplayAlbums && completedDisplayLoad == null)
+        )
+        val familyReviewError = if (approvedDisplayIds.isNotEmpty()) {
+            currentLibrary?.albumsError ?: "暂时无法读取部分展示相册".takeIf { completedDisplayLoad?.failed == true }
+        } else null
+        val scopedSaverPhotos = if (screensaverSettings.photoSource == ScreensaverSettings.PhotoSource.ALBUM) {
+            val selectedId = screensaverSettings.albumId
+            remember(currentLibrary?.albums, currentLibrary?.mediaByAlbum, validDisplayAlbumIds, selectedId) {
+                displayPhotos(
+                    currentLibrary?.albums.orEmpty(),
+                    currentLibrary?.mediaByAlbum.orEmpty(),
+                    validDisplayAlbumIds.intersect(setOf(selectedId)),
+                )
+            }
+        } else {
+            familyReviewPhotos
+        }
+
+        val activeViewer = viewer?.takeIf { request ->
+            !request.requiresDisplayAuthorization || request.items.all { it.id in familyReviewPhotoIds }
+        }
+        LaunchedEffect(viewer, activeViewer) {
+            if (activeViewer == null) viewer = null
+        }
+
         var peopleIds by remember(identityKey, repository) { mutableStateOf<Set<String>>(emptySet()) }
-        LaunchedEffect(repository, refreshToken, approvedIds, screensaverSettings.photoSource, scopedSaverPhotos) {
+        LaunchedEffect(repository, refreshToken, approvedDisplayIds, screensaverSettings.photoSource, scopedSaverPhotos) {
             peopleIds = emptySet()
             if (screensaverSettings.photoSource == ScreensaverSettings.PhotoSource.PEOPLE && scopedSaverPhotos.isNotEmpty()) {
                 val ids = runCatching { repository?.getPeoplePhotos().orEmpty().map { it.id }.toSet() }
@@ -358,31 +428,26 @@ fun NasPhotoTvApp() {
             screensaverVisible = true
         }
 
-        // 任意按键刷新「最后交互时间」（Compsoe 层：View 级监听收不到 Compose 已消费的按键）
-        val view = LocalView.current
-        DisposableEffect(view) {
-            val handler = View.OnKeyListener { _, keyCode, event ->
-                lastInteractionMs = System.currentTimeMillis()
-                // Compose 里没有任何节点持有焦点时，按键会落到 View 层：这里兜底退出屏保。
-                // 左右键必须放行给屏保，用于切换时钟样式/轮播来源。
-                if (screensaverVisible && event.action == android.view.KeyEvent.ACTION_DOWN) {
-                    val switchKey = keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT ||
-                        keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT
-                    if (switchKey) {
-                        false
-                    } else {
-                        screensaverVisible = false
-                        true
-                    }
-                } else false
+        // 同一次按键从按下到松开都由屏保消费，包含按住时的重复事件。
+        var screensaverExitKey by remember { mutableStateOf<Int?>(null) }
+        fun handleKey(event: android.view.KeyEvent): Boolean {
+            lastInteractionMs = System.currentTimeMillis()
+            if (screensaverExitKey == event.keyCode) {
+                if (event.action == android.view.KeyEvent.ACTION_UP) screensaverExitKey = null
+                return true
             }
+            if (!screensaverVisible || event.action != android.view.KeyEvent.ACTION_DOWN) return false
+            screensaverExitKey = event.keyCode
+            screensaverVisible = false
+            return true
+        }
+
+        val view = LocalView.current
+        DisposableEffect(view, identityKey) {
+            val handler = View.OnKeyListener { _, _, event -> handleKey(event) }
             view.setOnKeyListener(handler)
             onDispose { view.setOnKeyListener(null) }
         }
-
-        // 屏保覆盖层若没抢到焦点（下层页面仍持有），按键会走下层页面的预览链。
-        // 在根节点兜底：任何 KeyDown 都退出屏保，并吞掉配对的 KeyUp，避免松手时误触下层。
-        var swallowScreensaverKeyUp by remember { mutableStateOf(false) }
 
         // 空闲检测：有真实照片时才进入屏保
         LaunchedEffect(screensaverSettings, saverPhotos, loadState) {
@@ -411,42 +476,25 @@ fun NasPhotoTvApp() {
             Box(
                 Modifier
                     .fillMaxSize()
-                    .onPreviewKeyEvent { event ->
-                        lastInteractionMs = System.currentTimeMillis()
-                        if (screensaverVisible && event.type == KeyEventType.KeyDown) {
-                            if (event.key == Key.DirectionLeft || event.key == Key.DirectionRight) {
-                                // 待机界面左右键切换表盘或照片来源。
-                                val reverse = event.key == Key.DirectionLeft
-                                if (screensaverSettings.mode != ScreensaverSettings.Mode.CLOCK) {
-                                    SettingsStore.cycleScreensaverSource(MediaCache.albums, reverse)
-                                } else {
-                                    SettingsStore.cycleClockStyle(reverse)
-                                }
-                                swallowScreensaverKeyUp = true
-                                true
-                            } else {
-                                screensaverVisible = false
-                                swallowScreensaverKeyUp = true
-                                true
-                            }
-                        } else if (swallowScreensaverKeyUp && event.type == KeyEventType.KeyUp) {
-                            swallowScreensaverKeyUp = false
-                            true
-                        } else {
-                            false
-                        }
-                    },
+                    .onPreviewKeyEvent { handleKey(it.nativeKeyEvent) },
             ) {
                 AnimatedContent(
-                    targetState = Triple(route, viewer, player),
+                    targetState = AppContent(identityKey, route, activeViewer, player),
+                    contentKey = { content ->
+                        when (content.route) {
+                            AppRoute.Settings, AppRoute.Accounts -> content.route
+                            else -> content
+                        }
+                    },
                     transitionSpec = {
                         fadeIn(tween(220)) togetherWith fadeOut(tween(160))
                     },
                     label = "route",
-                ) { current ->
-                    val r: AppRoute = current.first
-                    val v: ViewerRequest? = current.second
-                    val p: PlayerRequest? = current.third
+                ) { (contentIdentity, r, v, p) ->
+                    // 在路由退场动画开始前切断旧账号或已撤销授权的图片。
+                    if (contentIdentity != identityKey ||
+                        (v?.requiresDisplayAuthorization == true && v.items.any { it.id !in familyReviewPhotoIds })
+                    ) return@AnimatedContent
                     when {
                         // 固定暗场：播放 / 看图不随外观模式变化，照片始终是主角。
                         p != null -> ProvideTvStage {
@@ -493,13 +541,23 @@ fun NasPhotoTvApp() {
 
                         r == AppRoute.Settings || r == AppRoute.Accounts -> SettingsScreen(
                             store = SettingsStore,
-                            onClose = { route = AppRoute.Library },
+                            onClose = { openDisplayAlbumsFromLibrary = false; route = AppRoute.Library },
                             onPreviewScreensaver = enterScreensaver,
-                            onOpenLibrary = { route = AppRoute.Library },
-                            onRefreshLibrary = { refreshToken += 1; route = AppRoute.Library },
+                            onOpenLibrary = { openDisplayAlbumsFromLibrary = false; route = AppRoute.Library },
+                            onRefreshLibrary = {
+                                openDisplayAlbumsFromLibrary = false
+                                refreshToken += 1
+                                route = AppRoute.Library
+                            },
                             modifier = Modifier.fillMaxSize(),
                             screensaverPhotos = saverPhotos,
-                            initialFocus = SettingsKey.ACC_CURRENT.takeIf { r == AppRoute.Accounts },
+                            initialFocus = when {
+                                r == AppRoute.Accounts -> SettingsKey.ACC_CURRENT
+                                openDisplayAlbumsFromLibrary -> SettingsKey.SS_DISPLAY_ALBUMS
+                                else -> null
+                            },
+                            openDisplayAlbumsInitially = r == AppRoute.Settings && openDisplayAlbumsFromLibrary,
+                            screensaverVisible = screensaverVisible,
                         )
 
                         r == AppRoute.PhonePhotos -> PhonePhotoScreen(
@@ -523,7 +581,16 @@ fun NasPhotoTvApp() {
                             when (val state = loadState) {
                             is LibraryLoad.Ready -> libraryStateHolder.SaveableStateProvider(identityKey) {
                                 LibraryScreen(
-                                    state = state.library,
+                                    state = state.library.copy(
+                                        familyReviewPhotos = familyReviewPhotos,
+                                        familyReviewLoading = familyReviewLoading,
+                                        familyReviewError = familyReviewError,
+                                    ),
+                                    onRetryLibrary = { refreshToken += 1 },
+                                    onOpenDisplayAlbums = {
+                                        openDisplayAlbumsFromLibrary = true
+                                        route = AppRoute.Settings
+                                    },
                                     onOpenPhoto = { items, index, title ->
                                         viewer = ViewerRequest(items, index, title)
                                     },
@@ -545,7 +612,7 @@ fun NasPhotoTvApp() {
                                     // repository 为 null（凭据还没配好）同样算失败，让用户看到可重试的提示。
                                     onLoadPersonPhotos = { personId ->
                                         repository?.let { repo ->
-                                            runCatching { repo.getPersonPhotos(personId) }.getOrNull()
+                                            libraryRequest { repo.getPersonPhotos(personId) }
                                         }
                                     },
                                     onLoadSmartAlbumMedia = { categoryId ->
@@ -629,7 +696,7 @@ fun NasPhotoTvApp() {
                                     onCancel = {
                                         startupTwoFactor = null
                                         repository?.cancelTwoFactor()
-                                        loadState = LibraryLoad.Error("已取消两步验证，可以重新连接")
+                                        showConnectionError("已取消两步验证，可以重新连接")
                                     },
                                     onDone = { code ->
                                         val repo = repository
@@ -638,9 +705,13 @@ fun NasPhotoTvApp() {
                                             uiScope.launch {
                                                 try {
                                                     repo.verifyTwoFactor(code)
+                                                    if (SettingsStore.nas.mediaIdentityKey() != identityKey) return@launch
                                                     startupTwoFactor = null
                                                     refreshToken += 1
+                                                } catch (cancelled: CancellationException) {
+                                                    throw cancelled
                                                 } catch (e: Exception) {
+                                                    if (SettingsStore.nas.mediaIdentityKey() != identityKey) return@launch
                                                     if (repo.hasPendingTwoFactor()) {
                                                         startupTwoFactor = startupTwoFactor?.copy(
                                                             busy = false,
@@ -649,9 +720,7 @@ fun NasPhotoTvApp() {
                                                     } else {
                                                         // 半登录会话已失效：收起输入层，回到可重试的错误页
                                                         startupTwoFactor = null
-                                                        loadState = LibraryLoad.Error(
-                                                            e.message ?: "两步验证失败，请重新连接",
-                                                        )
+                                                        showConnectionError(e.message ?: "两步验证失败，请重新连接")
                                                     }
                                                 }
                                             }
@@ -674,10 +743,6 @@ fun NasPhotoTvApp() {
                             onExit = {
                                 screensaverVisible = false
                                 lastInteractionMs = System.currentTimeMillis()
-                            },
-                            onCycleStyle = SettingsStore::cycleClockStyle,
-                            onCycleSource = { reverse ->
-                                SettingsStore.cycleScreensaverSource(MediaCache.albums, reverse)
                             },
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -717,6 +782,19 @@ private data class StartupTwoFactor(
     val challenge: FnOsTwoFactorChallenge,
     val busy: Boolean = false,
     val error: String? = null,
+)
+
+private data class DisplayAlbumResult(
+    val albumIds: Set<String>,
+    val revision: Int,
+    val failed: Boolean,
+)
+
+private data class AppContent(
+    val identityKey: String,
+    val route: AppRoute,
+    val viewer: ViewerRequest?,
+    val player: PlayerRequest?,
 )
 
 /** 媒体库的加载状态：所有内容都来自 NAS，没有就绪数据时显示对应引导页 */

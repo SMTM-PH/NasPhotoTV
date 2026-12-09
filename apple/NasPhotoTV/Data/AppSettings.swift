@@ -209,17 +209,12 @@ final class AppSettings: ObservableObject {
         FnOsAccess(host: host, port: port, username: username, password: password, accessCode: accessCode)
     }
 
-    private var displayAlbumKey: String {
-        let account = access
-        return "displayAlbums.\(account.baseUrl)|\(account.username)"
+    func displayAlbumIDs(for access: FnOsAccess) -> Set<String> {
+        Set(defaults.stringArray(forKey: "displayAlbums.\(access.ownerKey)") ?? [])
     }
 
-    func displayAlbumIDs() -> Set<String> {
-        Set(defaults.stringArray(forKey: displayAlbumKey) ?? [])
-    }
-
-    func saveDisplayAlbumIDs(_ ids: Set<String>) {
-        defaults.set(ids.sorted(), forKey: displayAlbumKey)
+    func saveDisplayAlbumIDs(_ ids: Set<String>, for access: FnOsAccess) {
+        defaults.set(ids.sorted(), forKey: "displayAlbums.\(access.ownerKey)")
     }
 
     /// 待机进入时间下一档：30 秒 → 1/2/5/10/30 分钟循环（对齐 Android cycleIdleTimeout）。

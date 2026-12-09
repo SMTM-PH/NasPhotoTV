@@ -64,6 +64,7 @@ internal fun GalleryTopBar(
     phonePhotosRequester: FocusRequester,
     settingsRequester: FocusRequester,
     onTabClick: (LibraryTab) -> Unit,
+    onTabFocused: (LibraryTab) -> Unit,
     onTabDown: () -> Unit,
     onHome: () -> Unit,
     onArtAlbum: () -> Unit,
@@ -120,6 +121,7 @@ internal fun GalleryTopBar(
             focusRequesters = tabFocusRequesters,
             artAlbumRequester = artAlbumRequester,
             onClick = onTabClick,
+            onFocused = onTabFocused,
             onArtAlbum = onArtAlbum,
             onDown = onTabDown,
             modifier = Modifier.weight(1f),
@@ -149,6 +151,7 @@ private fun GalleryTabs(
     focusRequesters: List<FocusRequester>,
     artAlbumRequester: FocusRequester,
     onClick: (LibraryTab) -> Unit,
+    onFocused: (LibraryTab) -> Unit,
     onArtAlbum: () -> Unit,
     onDown: () -> Unit,
     modifier: Modifier,
@@ -175,6 +178,7 @@ private fun GalleryTabs(
                     selectedTab = index == activeIndex,
                     requester = focusRequesters[index],
                     onClick = { onClick(tab) },
+                    onFocused = { onFocused(tab) },
                     onDown = onDown,
                     modifier = Modifier.weight(1f).height(controlHeight),
                 )
@@ -205,12 +209,14 @@ private fun GalleryTabControl(
     onClick: () -> Unit,
     onDown: () -> Unit,
     modifier: Modifier,
+    onFocused: () -> Unit = {},
 ) {
     val active = selectedTab == true
     TvFocusBox(
         focusRequester = requester,
         cornerRadiusDp = 10,
         focusedScale = 1.02f,
+        onFocusChanged = { if (it) onFocused() },
         onConfirm = onClick,
         onDown = onDown,
         modifier = modifier.semantics(mergeDescendants = true) {

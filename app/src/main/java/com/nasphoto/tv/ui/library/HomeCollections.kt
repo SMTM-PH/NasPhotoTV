@@ -8,6 +8,7 @@ package com.nasphoto.tv.ui.library
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
 import com.nasphoto.tv.ui.LibraryState
+import java.time.LocalDate
 
 /**
  * 首页「客厅相册」的一项。
@@ -38,24 +39,22 @@ internal data class HomeCollection(
         )
 }
 
-/**
- * 首页展示飞牛 AI 识别的事物 / 场景分类（ai-smart-rec）。
- *
- * 不再依赖「客厅展示相册」手动授权：文件夹相册仍可在「相册」Tab 浏览，
- * 首页回归用户想要的「AI 帮我分好类的相册」。
- */
-internal fun homeCollections(state: LibraryState): List<HomeCollection> =
+/** 首页和分类网格共用飞牛 AI 分类封面。 */
+internal fun smartHomeCollections(state: LibraryState): List<HomeCollection> =
     state.smartAlbums.map { album ->
         HomeCollection(
             id = "smart:${album.id}",
             title = album.name,
-            subtitle = if (album.itemCount > 0) {
-                "${album.itemCount} 项 · AI 场景事物"
-            } else {
-                "AI 场景事物"
-            },
+            subtitle = if (album.itemCount > 0) "${album.itemCount} 项" else "",
             smartAlbumId = album.id,
             coverUrl = album.coverUrl,
             itemCount = album.itemCount,
         )
     }
+
+/** 从当前账号的图库时间线生成「哪年今日」照片集。 */
+internal fun onThisDayCollections(libraryItems: List<MediaItem>, today: LocalDate): List<HomeCollection> {
+    return buildMemories(libraryItems, today).map { memory ->
+        HomeCollection(memory.key, memory.title, memory.subtitle, items = memory.items)
+    }
+}

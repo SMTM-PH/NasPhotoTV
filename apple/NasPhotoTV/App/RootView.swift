@@ -7,17 +7,21 @@ struct RootView: View {
     @ObservedObject private var settings = AppSettings.shared
 
     @State private var repository: FnOsRepository?
-    @State private var connecting = false
+    @State private var allowAutoReconnect = true
 
     var body: some View {
         Group {
             if let repository {
                 HomeView(repository: repository) {
                     repository.close()
+                    FavoritesStore.shared.clear()
                     self.repository = nil
                 }
+                .environment(\.nasTransport, repository.transport)
             } else {
-                ConnectView(settings: settings) { repo in
+                ConnectView(settings: settings, allowAutoReconnect: allowAutoReconnect) { repo in
+                    FavoritesStore.shared.load(access: repo.access)
+                    allowAutoReconnect = false
                     self.repository = repo
                 }
             }

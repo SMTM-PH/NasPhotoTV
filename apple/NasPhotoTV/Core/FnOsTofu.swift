@@ -72,24 +72,19 @@ final class FnOsTofuDelegate: NSObject, URLSessionDelegate {
     }
 }
 
-/// 全局传输层：API、图片（与后续视频）共用同一套
-/// 自签证书 TOFU 信任、cookie 与 AccessToken 注入。
-///
-/// token 是动态读的 —— 重新登录后不需要重建任何会话，
-/// 正在排队的图片请求会自动带上新 token。
-final class FnOsTransport {
+/// 单次 NAS 连接内，API、图片和视频共用 cookie、令牌与内存图片缓存。
+final class FnOsTransport: @unchecked Sendable {
 
-    static let shared = FnOsTransport()
-
-    /// 网络会话（TOFU 信任 + 系统级 cookie 存储）
     let session: URLSession
+    let imageCache = NasImageCache()
 
     private let lock = NSLock()
     private var _token: String?
+    private var closed = false
 
-    private init() {
-        let config = URLSessionConfiguration.default
-        config.httpCookieStorage = HTTPCookieStorage.shared
+    init() {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 30
         config.httpAdditionalHeaders = ["User-Agent": "NASPhotoTV/1.0 (Apple TV)"]
@@ -98,6 +93,23 @@ final class FnOsTransport {
 
     var token: String? {
         get { lock.lock(); defer { lock.unlock() }; return _token }
-        set { lock.lock(); _token = newValue; lock.unlock() }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            if !closed { _token = newValue }
+        }
+    }
+
+    func cookies(for url: URL) -> [HTTPCookie] {
+        session.configuration.httpCookieStorage?.cookies(for: url) ?? []
+    }
+
+    func close() {
+        lock.lock()
+        closed = true
+        _token = nil
+        lock.unlock()
+        session.invalidateAndCancel()
+        imageCache.removeAllObjects()
     }
 }

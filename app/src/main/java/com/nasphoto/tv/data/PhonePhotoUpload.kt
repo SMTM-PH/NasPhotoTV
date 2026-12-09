@@ -38,37 +38,41 @@ internal object PhonePhotoFiles {
 
     fun directory(context: Context): File = File(context.noBackupFilesDir, "phone_photos").apply { mkdirs() }
 
-    fun photos(context: Context): List<File> {
+    fun photos(context: Context, ownerKey: String?): List<File> = photoFiles(photoDirectory(context, ownerKey))
+        .sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
+
+    fun nasPhotos(context: Context, ownerKey: String): List<File> = photoFiles(photoDirectory(context, ownerKey))
+
+    private fun allPhotos(context: Context): List<File> {
         val root = directory(context)
         val accountPhotos = root.listFiles().orEmpty().filter { it.isDirectory && nasOwnerDirectory.matches(it.name) }
             .flatMap(::photoFiles)
-        return (photoFiles(root) + accountPhotos)
-            .sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
+        return photoFiles(root) + accountPhotos
     }
-
-    fun nasPhotos(context: Context, ownerKey: String): List<File> = photoFiles(nasDirectory(context, ownerKey))
 
     private fun photoFiles(folder: File): List<File> = folder.listFiles().orEmpty()
         .filter { it.isFile && it.extension in phonePhotoExtensions.values && it.length() > 0 }
 
-    private fun nasDirectory(context: Context, ownerKey: String): File {
+    private fun photoDirectory(context: Context, ownerKey: String?): File {
+        val root = directory(context)
+        if (ownerKey == null) return root
         require(nasOwnerDirectory.matches(ownerKey))
-        return File(directory(context), ownerKey)
+        return File(root, ownerKey)
     }
 
     @Synchronized
     fun save(context: Context, temporary: File, extension: String, nasOwnerKey: String?): Boolean {
-        val retained = photos(context)
+        val retained = allPhotos(context)
         if (retained.size >= PHOTO_COUNT_LIMIT || retained.sumOf(File::length) + temporary.length() > STORAGE_LIMIT) {
             return false
         }
-        val folder = nasOwnerKey?.let { nasDirectory(context, it) } ?: directory(context)
+        val folder = photoDirectory(context, nasOwnerKey)
         if (!folder.isDirectory && !folder.mkdirs()) return false
         return temporary.renameTo(File(folder, "${UUID.randomUUID()}.$extension"))
     }
 
     @Synchronized
-    fun clear(context: Context) = photos(context).forEach {
+    fun clear(context: Context, ownerKey: String?) = photos(context, ownerKey).forEach {
         if (it.delete()) {
             nasReceipt(it).delete()
             nasImportMarker(it).delete()

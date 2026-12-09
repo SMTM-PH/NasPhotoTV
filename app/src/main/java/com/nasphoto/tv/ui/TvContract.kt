@@ -59,6 +59,11 @@ data class LibraryState(
     val albumsError: String? = null,
     val smartAlbumsLoaded: Boolean = true,
     val isConnecting: Boolean = false,
+    val peopleError: String? = null,
+    /** 当前连接身份已授权、且仍可读取的客厅展示照片。 */
+    val familyReviewPhotos: List<com.nasphoto.tv.data.model.MediaItem> = emptyList(),
+    val familyReviewLoading: Boolean = false,
+    val familyReviewError: String? = null,
 )
 
 /**
@@ -70,6 +75,7 @@ data class ViewerRequest(
     val contextTitle: String,
     val startSlideshow: Boolean = false,
     val slideshowKey: String? = null,
+    val requiresDisplayAuthorization: Boolean = false,
 )
 
 /**

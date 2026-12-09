@@ -40,9 +40,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
@@ -73,16 +71,13 @@ import java.time.LocalDateTime
  *   4. 前景   CLOCK：时钟与退出提示（照片元信息永远不上屏）；
  *            照片模式只展示全屏照片或照片墙。
  *
- * 交互：←/→ 在屏保内切换表盘或照片来源，
- *       其他任意键退出；所有按键都被最外层 Box 吞掉，不会漏到下层页面。
+ * 交互：任意键退出，退出事件由应用外壳消费。
  */
 @Composable
 fun ScreensaverScreen(
     settings: ScreensaverSettings,
     photos: List<MediaItem>,
     onExit: () -> Unit,
-    onCycleStyle: (reverse: Boolean) -> Unit = {},
-    onCycleSource: (reverse: Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     // 屏保展示期间循环播放背景音乐（无音乐文件时自动静默）
@@ -140,16 +135,7 @@ fun ScreensaverScreen(
             .onFocusChanged { hasFocus = it.isFocused }
             .focusable()
             .onKeyEvent { event ->
-                if (event.type == KeyEventType.KeyDown) {
-                    when (event.key) {
-                        Key.DirectionLeft, Key.DirectionRight -> {
-                            val reverse = event.key == Key.DirectionLeft
-                            if (showClock) onCycleStyle(reverse) else onCycleSource(reverse)
-                        }
-
-                        else -> exitOnce()
-                    }
-                }
+                if (event.type == KeyEventType.KeyDown) exitOnce()
                 true // KeyDown/KeyUp 都吞掉：保证不会同时触发别的动作
             },
     ) {
@@ -201,7 +187,7 @@ fun ScreensaverScreen(
     DisposableEffect(activity) {
         val callback = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                onExit()
+                exitOnce()
             }
         }
         activity?.onBackPressedDispatcher?.addCallback(callback)
@@ -371,7 +357,7 @@ private fun rememberBreathingAlpha(active: Boolean): Float {
 // 退出提示
 // ---------------------------------------------------------------------------
 
-/** 「← → 换样式，其他键返回」：渐入 400ms，8s 后淡出且不再出现 */
+/** 进入时显示退出提示，8 秒后淡出。 */
 @Composable
 private fun ExitHint(modifier: Modifier = Modifier) {
     var visible by remember { mutableStateOf(true) }
@@ -403,7 +389,7 @@ private fun ExitHint(modifier: Modifier = Modifier) {
             )
             Spacer(Modifier.width(TvDimen.SpaceXs))
             Text(
-                text = "← → 换样式 · 其他键返回",
+                text = "按任意键退出",
                 fontSize = TvType.Tiny,
                 color = Color.White.copy(alpha = 0.42f),
                 letterSpacing = 2.sp,

@@ -11,15 +11,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
-import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
-import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed
-import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -55,20 +54,24 @@ internal fun HomeCollectionWaterfall(
     contentFocus: PendingFocus,
     onUpToTopBar: () -> Unit,
     onClose: () -> Unit,
+    loading: Boolean,
+    error: String?,
+    onRetry: () -> Unit,
 ) {
     val landingIndex = selectedIndex.coerceIn(0, collections.lastIndex.coerceAtLeast(0))
-    val gridState = rememberLazyStaggeredGridState(initialFirstVisibleItemIndex = landingIndex)
-    val backRequester = remember { FocusRequester() }
+    val gridState = rememberLazyGridState(initialFirstVisibleItemIndex = landingIndex)
+    val retryRequester = remember { FocusRequester() }
     val requestsById = remember { mutableMapOf<String, FocusRequester>() }
     val scope = rememberCoroutineScope()
+    val canRetry = error != null && !loading
     fun requesterFor(id: String) = requestsById.getOrPut(id, ::FocusRequester)
 
     suspend fun focusSelected() {
-        val collection = collections.getOrNull(landingIndex)
-        if (collection != null && gridState.layoutInfo.visibleItemsInfo.none { it.key == collection.id }) {
+        val collection = collections.getOrNull(landingIndex) ?: return
+        if (gridState.layoutInfo.visibleItemsInfo.none { it.key == collection.id }) {
             gridState.scrollToItem(landingIndex)
         }
-        val requester = collection?.let { requesterFor(it.id) } ?: backRequester
+        val requester = requesterFor(collection.id)
         repeat(4) {
             withFrameMillis { }
             if (runCatching { requester.requestFocus() }.isSuccess) return
@@ -76,43 +79,62 @@ internal fun HomeCollectionWaterfall(
     }
 
     val token = contentFocus.token
-    LaunchedEffect(token, collections.isEmpty()) {
-        focusSelected()
+    LaunchedEffect(token) {
+        if (token == 0) return@LaunchedEffect
+        val direct = contentFocus.direct
+        val block = contentFocus.block
+        if (direct != null) {
+            withFrameMillis { }
+            runCatching { direct.requestFocus() }
+        } else if (block?.first == BLOCK_CONTENT) {
+            when {
+                canRetry -> {
+                    withFrameMillis { }
+                    runCatching { retryRequester.requestFocus() }
+                }
+                collections.isNotEmpty() -> focusSelected()
+                else -> onUpToTopBar()
+            }
+        }
         contentFocus.consume(token)
     }
 
     Column(Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(
+        Text(
+            text = "智能分类",
+            modifier = Modifier.padding(
                 horizontal = TvDimen.ScreenPadding,
                 vertical = TvDimen.SpaceXs,
             ),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column {
-                Text("全部智能分类", color = TvColor.TextPrimary, style = MaterialTheme.typography.headlineMedium)
-                Text("${collections.size} 个分类", color = TvColor.TextSecondary, style = MaterialTheme.typography.bodyMedium)
-            }
-            DetailAction(
-                label = "返回回忆",
-                modifier = Modifier.verticalNav(
-                    onUp = onUpToTopBar,
-                    onDown = { scope.launch { focusSelected() } },
-                ),
-                focusRequester = backRequester,
-                onClick = onClose,
+            color = TvColor.TextPrimary,
+            style = MaterialTheme.typography.headlineMedium,
+        )
+        if (error != null && canRetry) {
+            LibraryRetryNotice(
+                message = error,
+                focusRequester = retryRequester,
+                onRetry = { onUpToTopBar(); onRetry() },
+                onUp = onClose,
+                onDown = if (collections.isNotEmpty()) ({ scope.launch { focusSelected() } }) else null,
             )
         }
         if (collections.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text("暂无智能分类", color = TvColor.TextSecondary, style = MaterialTheme.typography.bodyLarge)
+                val message = when {
+                    loading -> "正在读取智能分类…"
+                    error != null -> null
+                    else -> "在飞牛相册开启 AI 识别后可查看分类"
+                }
+                if (message != null) {
+                    Text(message, color = TvColor.TextSecondary, style = MaterialTheme.typography.bodyLarge)
+                }
             }
         } else {
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 val columns = if (maxWidth < 800.dp) 3 else 4
-                LazyVerticalStaggeredGrid(
-                    columns = StaggeredGridCells.Fixed(columns),
+                LaunchedEffect(landingIndex, columns) { scrollGridTo(gridState, landingIndex, columns) }
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(columns),
                     state = gridState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
@@ -120,24 +142,19 @@ internal fun HomeCollectionWaterfall(
                         vertical = TvDimen.SpaceXs,
                     ),
                     horizontalArrangement = Arrangement.spacedBy(TvDimen.SpaceS),
-                    verticalItemSpacing = TvDimen.SpaceS,
+                    verticalArrangement = Arrangement.spacedBy(TvDimen.SpaceS),
                 ) {
                     itemsIndexed(collections, key = { _, collection -> collection.id }) { index, collection ->
-                        val height = when (index % 5) {
-                            0, 3 -> 166.dp
-                            1 -> 124.dp
-                            else -> 146.dp
-                        }
                         val shape = RoundedCornerShape(TvDimen.CinemaThumbnailRadius)
                         TvFocusBox(
-                            modifier = Modifier.fillMaxWidth().height(height)
+                            modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f)
                                 .semantics(mergeDescendants = true) { role = Role.Button }
                                 .clip(shape)
                                 .background(TvColor.Surface),
                             focusRequester = requesterFor(collection.id),
                             focusedScale = 1.035f,
                             cornerRadiusDp = 8,
-                            onUp = if (index < columns) ({ backRequester.requestFocus() }) else null,
+                            onUp = if (index < columns) onClose else null,
                             onFocusChanged = { if (it) onSelect(collection) },
                             onConfirm = {
                                 onSelect(collection)

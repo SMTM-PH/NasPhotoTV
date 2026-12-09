@@ -12,6 +12,7 @@ struct FnOsAccess: Equatable {
     private let endpoint: URLComponents?
 
     var baseUrl: String { endpoint?.string ?? "" }
+    var ownerKey: String { "\(baseUrl)|\(username)" }
     var wsUrl: URL? {
         guard var parts = endpoint else { return nil }
         parts.scheme = parts.scheme == "http" ? "ws" : "wss"
@@ -78,6 +79,8 @@ private struct PendingTwoFactor {
 actor FnOsApi {
 
     private let access: FnOsAccess
+    private let transport: FnOsTransport
+    private var requestIds = FnOsReqId()
 
     private var session: FnOsSession?
     private var wsTask: URLSessionWebSocketTask?
@@ -96,9 +99,11 @@ actor FnOsApi {
 
     /// 进行中的登录任务（actor 串行 + 任务去重，等价于 Android 端的 loginMutex）
     private var loginTask: Task<FnOsSession, Error>?
+    private var closed = false
 
-    init(access: FnOsAccess) {
+    init(access: FnOsAccess, transport: FnOsTransport) {
         self.access = access
+        self.transport = transport
     }
 
     deinit {
@@ -189,7 +194,7 @@ actor FnOsApi {
         var body = Data(header.utf8)
         body.append(photo.data)
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
-        let (_, response) = try await FnOsTransport.shared.session.upload(for: request, from: body)
+        let (_, response) = try await transport.session.upload(for: request, from: body)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw FnOsError("飞牛拒绝保存照片文件")
         }
@@ -225,11 +230,16 @@ actor FnOsApi {
     }
 
     func close() {
+        closed = true
+        loginTask?.cancel()
         pingTask?.cancel()
         pingTask = nil
         wsDelegate?.invalidate()
+        wsDelegate = nil
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
+        wsOpen = false
+        wsBuffer.removeAll()
         session = nil
         pendingTwoFactor = nil
     }
@@ -253,6 +263,7 @@ actor FnOsApi {
     /// 与登录一样走 RSA+AES 加密信封，且必须在登录用的同一 WebSocket 上发送
     /// （`accessToken` 只对该连接有效）。
     func verifyTwoFactor(code: String) async throws {
+        guard !closed else { throw CancellationError() }
         let digits = code.filter(\.isNumber)
         guard digits.count == 6 else { throw FnOsError("请输入 6 位动态验证码") }
         guard let pending = pendingTwoFactor else {
@@ -260,7 +271,7 @@ actor FnOsApi {
         }
         let payload = Json([
             "req": "user.2fa.loginVerify",
-            "reqid": FnOsReqId.shared.next(),
+            "reqid": requestIds.next(),
             "si": pending.si,
             "accessToken": pending.accessToken,
             "code": digits,
@@ -272,6 +283,7 @@ actor FnOsApi {
             "did": pending.did,
         ])
         let reply = try await wsRequest(try encryptEnvelope(pending.pub, payload))
+        guard !closed else { throw CancellationError() }
         let errno = reply.int("errno")
         let result = reply.string("result")
         if errno != 0 || result != "succ" {
@@ -282,10 +294,10 @@ actor FnOsApi {
         }
         let token = reply.string("token")
         guard !token.isEmpty else { throw FnOsError("两步验证通过，但 NAS 没有返回 AccessToken") }
-        FnOsReqId.shared.setBackId(reply.string("backId"))
+        requestIds.setBackId(reply.string("backId"))
         let newSession = FnOsSession(token: token, secret: reply.string("secret"))
         session = newSession
-        FnOsTransport.shared.token = newSession.token
+        transport.token = newSession.token
         pendingTwoFactor = nil
         startPing()
     }
@@ -370,7 +382,7 @@ actor FnOsApi {
             request.httpBody = Data(body.utf8)
             request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         }
-        let (data, response) = try await FnOsTransport.shared.session.data(for: request)
+        let (data, response) = try await transport.session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw FnOsError("NAS 响应不是 HTTP") }
         guard (200..<300).contains(http.statusCode) else {
             throw FnOsHttpError(
@@ -402,6 +414,7 @@ actor FnOsApi {
     // MARK: - 登录
 
     private func ensureSession(force: Bool) async throws -> FnOsSession {
+        guard !closed else { throw CancellationError() }
         // 卡在两步验证时不能重新登录：那会丢掉服务端下发的临时凭证和当前连接。
         if let pending = pendingTwoFactor { throw FnOsTwoFactorRequired(pending.challenge) }
         if !force, let session { return session }
@@ -415,6 +428,7 @@ actor FnOsApi {
         loginTask = task
         defer { loginTask = nil }
         let result = try await task.value
+        guard !closed else { throw CancellationError() }
         session = result
         return result
     }
@@ -426,7 +440,7 @@ actor FnOsApi {
         wsDelegate?.invalidate()
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
-        FnOsReqId.shared.reset()
+        requestIds.reset()
         wsBuffer = []
         wsOpen = false
 
@@ -434,10 +448,12 @@ actor FnOsApi {
         if !access.accessCode.isEmpty {
             try await verifyAccessCode()
         }
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
 
         let delegate = FnOsWsDelegate()
         wsDelegate = delegate
-        let task = FnOsTransport.shared.session.webSocketTask(with: wsUrl)
+        let task = transport.session.webSocketTask(with: wsUrl)
         wsTask = task
         task.delegate = delegate
         delegate.onMessage = { [weak self] text in
@@ -455,7 +471,7 @@ actor FnOsApi {
         do {
             let hello = try await wsRequest(Json([
                 "req": "util.crypto.getRSAPub",
-                "reqid": FnOsReqId.shared.next(),
+                "reqid": requestIds.next(),
             ]))
             let helloErrno = hello.int("errno", 0)
             guard helloErrno == 0 else {
@@ -470,7 +486,7 @@ actor FnOsApi {
             let did = FnOsDeviceId.get()
             let payload = Json([
                 "req": "user.login",
-                "reqid": FnOsReqId.shared.next(),
+                "reqid": requestIds.next(),
                 "si": si,
                 "user": access.username,
                 "password": access.password,
@@ -502,12 +518,13 @@ actor FnOsApi {
     /// 登录响应分类。fnOS 在密码正确但需要两步验证时，`errno=0`、`result=succ`，
     /// 但 `token` 为空，只给一个临时 `accessToken`。
     private func classifyLoginReply(_ reply: Json, pub: String, si: String, did: String) throws -> FnOsSession {
+        guard !closed else { throw CancellationError() }
         let token = reply.string("token").trimmingCharacters(in: .whitespaces)
         if !token.isEmpty {
-            FnOsReqId.shared.setBackId(reply.string("backId"))
+            requestIds.setBackId(reply.string("backId"))
             pendingTwoFactor = nil
             let newSession = FnOsSession(token: token, secret: reply.string("secret"))
-            FnOsTransport.shared.token = newSession.token
+            transport.token = newSession.token
             startPing()
             return newSession
         }
@@ -632,7 +649,7 @@ actor FnOsApi {
         request.timeoutInterval = 30
         request.setValue(code, forHTTPHeaderField: "x-access-code")
         request.setValue("web", forHTTPHeaderField: "x-access-source")
-        let (_, response) = try await FnOsTransport.shared.session.data(for: request)
+        let (_, response) = try await transport.session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw FnOsError("访问码校验失败") }
         guard (200..<300).contains(http.statusCode) else {
             // 401 = 访问码本身不对（或已被管理员改掉），其余状态码是网关/网络问题

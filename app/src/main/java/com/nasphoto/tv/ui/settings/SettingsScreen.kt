@@ -82,6 +82,8 @@ fun SettingsScreen(
     screensaverPhotos: List<MediaItem> = emptyList(),
     onRefreshLibrary: () -> Unit = onClose,
     initialFocus: SettingsKey? = null,
+    openDisplayAlbumsInitially: Boolean = false,
+    screensaverVisible: Boolean = false,
 ) {
     val feedback = remember { SettingsFeedback() }
     val scope = rememberCoroutineScope()
@@ -95,28 +97,62 @@ fun SettingsScreen(
         )
     }
     // 当前聚焦行：右侧面板据此切换；首次未配置 NAS 时直接落在「地址」行
-    val initialKey = remember(initialFocus) {
-        initialFocus ?: if (store.nas.isConfigured) INITIAL_KEY else SettingsKey.NAS_HOST
+    val initialKey = remember(initialFocus, openDisplayAlbumsInitially) {
+        when {
+            openDisplayAlbumsInitially -> SettingsKey.SS_DISPLAY_ALBUMS
+            initialFocus != null -> initialFocus
+            store.nas.isConfigured -> INITIAL_KEY
+            else -> SettingsKey.NAS_HOST
+        }
     }
     var focusedKey by remember(initialKey) { mutableStateOf(initialKey) }
+    var focusedCategory by remember { mutableStateOf<SettingsGroup?>(null) }
+    var focusBeforeScreensaver by remember { mutableStateOf<Pair<SettingsKey, SettingsGroup?>?>(null) }
     val activeGroup = focusedKey.group
     val listState = key(activeGroup) { rememberLazyListState(rowIndexInList(focusedKey)) }
     val requesters = remember { SettingsKey.entries.associateWith { FocusRequester() } }
     val categoryRequesters = remember { SettingsGroup.entries.associateWith { FocusRequester() } }
     var pendingRowFocus by remember(initialKey) { mutableStateOf<SettingsKey?>(initialKey) }
+    var displayAlbumsOpen by remember { mutableStateOf(openDisplayAlbumsInitially) }
 
     fun selectGroup(group: SettingsGroup) {
         if (focusedKey.group != group) focusedKey = SettingsRowsByGroup.getValue(group).first()
     }
 
-    LaunchedEffect(pendingRowFocus, activeGroup) {
+    fun closeDisplayAlbums() {
+        displayAlbumsOpen = false
+        focusedKey = SettingsKey.SS_DISPLAY_ALBUMS
+        pendingRowFocus = SettingsKey.SS_DISPLAY_ALBUMS
+    }
+
+    LaunchedEffect(pendingRowFocus, activeGroup, displayAlbumsOpen) {
+        if (displayAlbumsOpen) return@LaunchedEffect
         val target = pendingRowFocus?.takeIf { it.group == activeGroup } ?: return@LaunchedEffect
         listState.scrollToItem(rowIndexInList(target))
         repeat(15) {
             withFrameMillis { }
-            if (runCatching { requesters.getValue(target).requestFocus() }.isSuccess) {
+            runCatching { requesters.getValue(target).requestFocus() }
+            if (focusedCategory == null && focusedKey == target) {
                 pendingRowFocus = null
                 return@LaunchedEffect
+            }
+        }
+        pendingRowFocus = null
+    }
+
+    LaunchedEffect(screensaverVisible) {
+        if (screensaverVisible) {
+            focusBeforeScreensaver = focusedKey to focusedCategory
+        } else {
+            val (row, category) = focusBeforeScreensaver ?: return@LaunchedEffect
+            focusBeforeScreensaver = null
+            if (displayAlbumsOpen) return@LaunchedEffect
+            focusedKey = row
+            if (category == null) {
+                pendingRowFocus = row
+            } else {
+                withFrameMillis { }
+                categoryRequesters.getValue(category).requestFocus()
             }
         }
     }
@@ -128,17 +164,6 @@ fun SettingsScreen(
     // 密码 / 访问码的电视键盘输入层
     var textTarget by remember { mutableStateOf<SettingsKey?>(null) }
     var editorOpened by remember { mutableStateOf(false) }
-    var displayAlbumsOpen by remember { mutableStateOf(false) }
-    var displayAlbumsOpened by remember { mutableStateOf(false) }
-
-    LaunchedEffect(displayAlbumsOpen) {
-        if (displayAlbumsOpen) {
-            displayAlbumsOpened = true
-        } else if (displayAlbumsOpened) {
-            focusedKey = SettingsKey.SS_DISPLAY_ALBUMS
-            pendingRowFocus = SettingsKey.SS_DISPLAY_ALBUMS
-        }
-    }
 
     // 关闭输入层后把焦点还给刚才那一行（输入层拿到焦点时原焦点已丢失）
     LaunchedEffect(textTarget) {
@@ -212,7 +237,7 @@ fun SettingsScreen(
                         // 两步验证浮层在最上层：BACK 只取消验证，不能顺手退出整个设置页
                         feedback.cancelTwoFactor()
                     } else if (displayAlbumsOpen) {
-                        displayAlbumsOpen = false
+                        closeDisplayAlbums()
                     } else if (textTarget != null) {
                         textTarget = null
                     } else if (feedback.showDesignDetail) {
@@ -231,7 +256,12 @@ fun SettingsScreen(
             SettingsCategoryBar(
                 activeGroup = activeGroup,
                 requesters = categoryRequesters,
-                onFocused = { group -> if (!displayAlbumsOpen) selectGroup(group) },
+                onFocused = { group ->
+                    if (!displayAlbumsOpen && !screensaverVisible) {
+                        focusedCategory = group
+                        selectGroup(group)
+                    }
+                },
                 onEnter = { group ->
                     if (!displayAlbumsOpen) {
                         selectGroup(group)
@@ -256,7 +286,12 @@ fun SettingsScreen(
                         actions = actions,
                         listState = listState,
                         focusedKey = focusedKey,
-                        onFocusKey = { focusedKey = it },
+                        onFocusKey = {
+                            if (!screensaverVisible) {
+                                focusedCategory = null
+                                focusedKey = it
+                            }
+                        },
                         requesterFor = requesters::getValue,
                         categoryFocus = categoryRequesters.getValue(focusedKey.group),
                         onQueue = { key -> actionQueue.trySend(key) },
@@ -282,7 +317,7 @@ fun SettingsScreen(
                             .padding(TvDimen.SpaceM),
                     ) {
                         if (displayAlbumsOpen) {
-                            SettingsDisplayAlbumsPanel(store, onClose = { displayAlbumsOpen = false })
+                            SettingsDisplayAlbumsPanel(store, onClose = ::closeDisplayAlbums)
                         } else {
                             when (focusedKey.group) {
                                 SettingsGroup.APPEARANCE -> SettingsAppearancePanel(store)

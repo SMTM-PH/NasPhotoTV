@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -38,15 +39,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -54,7 +59,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -82,6 +87,7 @@ import com.nasphoto.tv.data.model.PlaybackSettings
 import com.nasphoto.tv.data.model.PortraitFit
 import com.nasphoto.tv.data.model.isPortraitVideo
 import com.nasphoto.tv.ui.common.MediaImage
+import com.nasphoto.tv.ui.library.TvFocusBox
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
 import com.nasphoto.tv.ui.theme.TvType
@@ -156,6 +162,7 @@ fun VideoPlayerScreen(
      */
     val deviceProfile = remember { VideoCapabilityProbe.query(context) }
     val focusRequester = remember { FocusRequester() }
+    val retryFocus = remember { FocusRequester() }
 
     fun showControls() {
         controlsVisible = true
@@ -205,6 +212,24 @@ fun VideoPlayerScreen(
                 repeatMode = if (settings.loopMode) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
                 playWhenReady = true
             }
+    }
+
+    fun retryPlayback() {
+        if (playError == null) return
+        playError = null
+        buffering = true
+        // prepare() 重试当前媒体，保留已播放的位置和画面方向。
+        player.prepare()
+        player.play()
+        showControls()
+    }
+
+    fun moveToVideo(offset: Int) {
+        val target = index + offset
+        if (target in videos.indices) {
+            index = target
+            showControls()
+        }
     }
 
     DisposableEffect(player) {
@@ -273,6 +298,7 @@ fun VideoPlayerScreen(
              * error，若不处理用户只能看到一块永久黑屏。
              */
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                Log.w(TAG, "playbackError=${error.errorCodeName} cause=${error.cause?.javaClass?.simpleName}")
                 val fallback = describePlayerError(error)
                 // 解码类失败时，用设备能力 + 视频规格生成针对性诊断（见 VideoCapabilityProbe）
                 val assessment = videos.getOrNull(index)?.let {
@@ -315,9 +341,19 @@ fun VideoPlayerScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        delay(60)
-        runCatching { focusRequester.requestFocus() }
+    val hasPlaybackError = playError != null
+    LaunchedEffect(hasPlaybackError) {
+        if (hasPlaybackError) {
+            // 播放出错与返回、换片可能同时发生，错误按钮未挂载时继续保留原焦点。
+            repeat(4) {
+                withFrameMillis { }
+                if (runCatching { retryFocus.requestFocus() }.isSuccess) return@LaunchedEffect
+            }
+        } else {
+            // 打开播放器时等待路由转场中的焦点节点挂载。
+            delay(60)
+            runCatching { focusRequester.requestFocus() }
+        }
     }
 
     BackHandler(onBack = onClose)
@@ -326,17 +362,21 @@ fun VideoPlayerScreen(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
-            .focusRequester(focusRequester)
-            .focusable()
-            .onKeyEvent { event ->
-                if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (event.key) {
                     Key.Back, Key.Escape -> {
                         onClose()
                         true
                     }
 
-                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter,
+                    Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
+                        if (hasPlaybackError) return@onPreviewKeyEvent false
+                        if (player.isPlaying) player.pause() else player.play()
+                        showControls()
+                        true
+                    }
+
                     Key.MediaPlayPause, Key.MediaPlay, Key.MediaPause,
                     -> {
                         if (player.isPlaying) player.pause() else player.play()
@@ -345,18 +385,21 @@ fun VideoPlayerScreen(
                     }
 
                     Key.DirectionLeft -> {
+                        if (hasPlaybackError) return@onPreviewKeyEvent false
                         player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L))
                         showControls()
                         true
                     }
 
                     Key.DirectionRight -> {
+                        if (hasPlaybackError) return@onPreviewKeyEvent false
                         player.seekTo(player.currentPosition + 10_000L)
                         showControls()
                         true
                     }
 
                     Key.DirectionUp, Key.DirectionDown -> {
+                        if (hasPlaybackError) return@onPreviewKeyEvent true
                         if (controlsVisible) controlsVisible = false else showControls()
                         true
                     }
@@ -390,27 +433,21 @@ fun VideoPlayerScreen(
                         true
                     }
 
-                    // 遥控器没有独立的「下一个」键时，播放失败后用户会被困在
-                    // 同一个视频里；媒体键 NEXT/PREVIOUS 直接切相邻素材。
                     Key.MediaNext, Key.MediaSkipForward -> {
-                        if (index < videos.lastIndex) {
-                            index += 1
-                            showControls()
-                        }
+                        moveToVideo(1)
                         true
                     }
 
                     Key.MediaPrevious, Key.MediaSkipBackward -> {
-                        if (index > 0) {
-                            index -= 1
-                            showControls()
-                        }
+                        moveToVideo(-1)
                         true
                     }
 
                     else -> false
                 }
-            },
+            }
+            .focusRequester(focusRequester)
+            .focusable(),
     ) {
         // 竖屏素材：默认用「封面放大 + 压暗」铺满左右留黑，避免 2160×3840 的素材
         // 在 1080p 电视上只占中间 607px、两侧各 656px 死黑带来的「不支持竖屏」观感。
@@ -438,38 +475,45 @@ fun VideoPlayerScreen(
         // 16:9 屏上这个系数是 0.5625 —— 旋转后画面正好占满高度、两侧留黑。
         BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             val fitScale = rotationFitScale(maxWidth.value, maxHeight.value, effectiveDegrees)
-            AndroidView(
-                factory = { ctx ->
-                    // TextureView 版 PlayerView：SurfaceView 的内容不受父级 View 旋转影响，
-                    // 手动旋转会在部分盒子上「按了没反应」。详见 layout/player_view_rotatable.xml。
-                    (LayoutInflater.from(ctx)
-                        .inflate(R.layout.player_view_rotatable, null) as PlayerView).apply {
-                        layoutParams = FrameLayout.LayoutParams(
-                            FrameLayout.LayoutParams.MATCH_PARENT,
-                            FrameLayout.LayoutParams.MATCH_PARENT,
-                        )
-                        useController = false
-                        setShutterBackgroundColor(android.graphics.Color.BLACK)
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        isFocusable = false
-                        isClickable = false
-                        this.player = player
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxSize(fitScale)
-                    .graphicsLayer { rotationZ = effectiveDegrees.toFloat() },
-                update = { view ->
-                    view.player = player
-                    // FILL：按高度铺满并裁掉左右（竖屏素材会切掉上下）；FIT/AUTO：完整画面
-                    val mode = if (portrait && portraitFit == PortraitFit.FILL) {
-                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                    } else {
-                        AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    }
-                    if (view.resizeMode != mode) view.resizeMode = mode
-                },
-            )
+            val needsRotation = effectiveDegrees != 0
+            key(needsRotation) {
+                AndroidView(
+                    factory = { ctx ->
+                        // 默认使用 SurfaceView。需要对画面应用额外旋转时才启用 TextureView。
+                        val playerView = if (needsRotation) {
+                            LayoutInflater.from(ctx).inflate(R.layout.player_view_rotatable, null) as PlayerView
+                        } else {
+                            PlayerView(ctx)
+                        }
+                        playerView.apply {
+                            layoutParams = FrameLayout.LayoutParams(
+                                FrameLayout.LayoutParams.MATCH_PARENT,
+                                FrameLayout.LayoutParams.MATCH_PARENT,
+                            )
+                            useController = false
+                            setShutterBackgroundColor(android.graphics.Color.BLACK)
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            isFocusable = false
+                            isClickable = false
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize(fitScale)
+                        .graphicsLayer { rotationZ = effectiveDegrees.toFloat() },
+                    update = { view ->
+                        view.player = player
+                        // FILL：按高度铺满并裁掉左右（竖屏素材会切掉上下）；FIT/AUTO：完整画面
+                        val mode = if (portrait && portraitFit == PortraitFit.FILL) {
+                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        } else {
+                            AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        }
+                        if (view.resizeMode != mode) view.resizeMode = mode
+                    },
+                    onReset = null,
+                    onRelease = { view -> view.player = null },
+                )
+            }
         }
 
         val err = playError
@@ -496,9 +540,12 @@ fun VideoPlayerScreen(
                 title = failedItem?.title.orEmpty(),
                 spec = failedItem?.resolution.orEmpty(),
                 reason = err,
-                canGoNext = index < videos.lastIndex,
                 position = index + 1,
                 total = videos.size,
+                retryFocus = retryFocus,
+                onRetry = ::retryPlayback,
+                onNext = if (index < videos.lastIndex) ({ moveToVideo(1) }) else null,
+                onClose = onClose,
                 modifier = Modifier.align(Alignment.Center),
             )
         } else if (buffering) {
@@ -512,7 +559,7 @@ fun VideoPlayerScreen(
         }
 
         AnimatedVisibility(
-            visible = controlsVisible,
+            visible = controlsVisible && err == null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize(),
@@ -610,9 +657,12 @@ private fun PlaybackFailureCard(
     title: String,
     spec: String,
     reason: String,
-    canGoNext: Boolean,
     position: Int,
     total: Int,
+    retryFocus: FocusRequester,
+    onRetry: () -> Unit,
+    onNext: (() -> Unit)?,
+    onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -632,7 +682,7 @@ private fun PlaybackFailureCard(
         )
         Spacer(Modifier.height(TvDimen.SpaceM))
         Text(
-            text = "这个视频无法在当前设备播放",
+            text = "视频播放失败",
             color = TvColor.TextPrimary,
             fontSize = TvType.Section,
             fontWeight = FontWeight.SemiBold,
@@ -663,16 +713,50 @@ private fun PlaybackFailureCard(
             textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(TvDimen.SpaceL))
-        Text(
-            text = if (canGoNext) {
-                "按遥控器「下一曲」跳到下一个（第 $position / $total 个）"
-            } else {
-                "已经是最后一个（第 $position / $total 个），按 BACK 返回"
-            },
-            color = TvColor.TextSecondary,
-            fontSize = TvType.Caption,
-            textAlign = TextAlign.Center,
-        )
+        if (total > 1) {
+            Text("第 $position / $total 条", color = TvColor.TextSecondary, fontSize = TvType.Caption)
+            Spacer(Modifier.height(TvDimen.SpaceS))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(TvDimen.SpaceM)) {
+            PlaybackFailureAction(
+                label = "重试",
+                focusRequester = retryFocus,
+                onClick = onRetry,
+            )
+            if (onNext != null) PlaybackFailureAction("下一条", onClick = onNext)
+            PlaybackFailureAction("返回", onClick = onClose)
+        }
+    }
+}
+
+@Composable
+private fun PlaybackFailureAction(
+    label: String,
+    focusRequester: FocusRequester? = null,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(TvDimen.RadiusS)
+    TvFocusBox(
+        modifier = Modifier.heightIn(min = TvDimen.ControlHeight),
+        cornerRadiusDp = TvDimen.RadiusS.value.toInt(),
+        focusRequester = focusRequester,
+        onConfirm = onClick,
+    ) { focused ->
+        val glow = if (focused) {
+            Modifier.shadow(TvDimen.FocusElevation, shape, ambientColor = TvColor.FocusRingGlow, spotColor = TvColor.FocusRingGlow)
+        } else {
+            Modifier
+        }
+        Box(
+            Modifier.align(Alignment.Center)
+                .then(glow)
+                .background(if (focused) TvColor.Accent else TvColor.SurfaceHigh, shape)
+                .padding(horizontal = TvDimen.SpaceL)
+                .height(TvDimen.ControlHeight),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(label, color = if (focused) TvColor.InkOnAccent else TvColor.TextPrimary, fontSize = TvType.Body)
+        }
     }
 }
 

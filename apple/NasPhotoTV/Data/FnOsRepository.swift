@@ -11,8 +11,9 @@ import Foundation
 final class FnOsRepository {
 
     let access: FnOsAccess
+    let transport: FnOsTransport
+    private(set) var isActive = true
     private let api: FnOsApi
-    private var recentCache: [MediaItem] = []
     private var albumCache: [String: [MediaItem]] = [:]
     private var personCache: [Person] = []
     private var smartAlbumCache: [Album] = []
@@ -43,16 +44,15 @@ final class FnOsRepository {
 
     init(access: FnOsAccess) {
         self.access = access
-        self.api = FnOsApi(access: access)
-    }
-
-    /// 屏保照片池：最近的照片（不含视频），实况照片会带动态片段
-    var screensaverPhotos: [MediaItem] {
-        recentCache.filter { $0.type == .photo }
+        let transport = FnOsTransport()
+        self.transport = transport
+        self.api = FnOsApi(access: access, transport: transport)
     }
 
     func close() {
-        // FnOsApi 是 actor：fire-and-forget 关闭（取消心跳、断开 WebSocket）
+        guard isActive else { return }
+        isActive = false
+        transport.close()
         Task { await api.close() }
     }
 
@@ -130,7 +130,6 @@ final class FnOsRepository {
             throw FnOsError("图库未读取完整，请刷新后重试")
         }
         let result = library.values.sorted(by: Self.newer)
-        recentCache = result
         return result
     }
 
@@ -190,6 +189,7 @@ final class FnOsRepository {
                 KeyValue("limit", "300"),
             ],
         )
+        if own.int("total", -1) != 0 { _ = try Self.requiredList(own, context: "相册") }
         // 共享相册是独立路由；失败不影响自己的相册
         let shared = try? await api.getJson(
             Self.sharedAlbums,
@@ -209,12 +209,13 @@ final class FnOsRepository {
     }
 
     /// 某个相册下的全部媒体（按拍摄时间倒序，逐页拉全）。
-    func getAlbumMedia(albumId: String) async throws -> [MediaItem] {
-        if let cached = albumCache[albumId] { return cached }
+    func getAlbumMedia(albumId: String, requireFresh: Bool = false) async throws -> [MediaItem] {
+        if !requireFresh, let cached = albumCache[albumId] { return cached }
         var collected = LinkedHashMap()
         var offset = 0
         var total = -1
         while true {
+            try Task.checkCancellation()
             let data = try await api.getJson(
                 Self.albumPhotos,
                 params: [
@@ -225,21 +226,25 @@ final class FnOsRepository {
                     KeyValue("limit", String(Self.albumPageSize)),
                 ],
             )
+            try Task.checkCancellation()
             // 只信任「> 0」的 total：部分版本对 album/photos 不返回 total 或默认 0，
             // 若把 0 当成终点会在第一页就误停。
             if total <= 0 {
                 let reported = data.int("total", -1)
                 if reported > 0 { total = reported }
             }
-            let page = Self.parseMediaList(data, baseUrl: access.baseUrl).map { item in
+            let rawPage = data.int("total", -1) == 0 && data.raw["list"] == nil
+                ? [] : try Self.requiredList(data, context: "相册媒体")
+            let page = rawPage.compactMap { json -> MediaItem? in
+                guard let item = Self.parseMedia(json, baseUrl: access.baseUrl) else { return nil }
                 var copy = item
                 copy.albumId = albumId
                 return copy
             }
             let before = collected.count
             for item in page { collected.putIfAbsent(item) }
-            offset += page.count
-            if page.isEmpty { break }
+            offset += rawPage.count
+            if rawPage.isEmpty { break }
             if total > 0 && collected.count >= total { break }
             if collected.count == before { break } // 整页都是重复项：边界异常
             if offset >= Self.maxAlbumItems { break }
@@ -451,7 +456,7 @@ extension FnOsRepository {
     func getPersonPhotos(personId: String, limit: Int = 20_000) async throws -> [MediaItem] {
         let key = "person:\(personId)"
         if let cached = collectionCache[key] { return cached }
-        let timeline = (try? await api.getJson(Self.personTimeline, params: [KeyValue("id", personId)])) ?? Json([:])
+        let timeline = try await api.getJson(Self.personTimeline, params: [KeyValue("id", personId)])
         var out: [MediaItem] = []
         for day in Self.responseList(timeline) {
             let y = day.int("year"), m = day.int("month"), d = day.int("day")
@@ -461,7 +466,8 @@ extension FnOsRepository {
             var offset = 0
             var gotInDay = 0
             while out.count < limit && (dayCount <= 0 || gotInDay < dayCount) {
-                guard let data = try? await api.getJson(Self.personLibraryList, params: Self.personDayParams(personId, ymd, offset: offset)) else { break }
+                try Task.checkCancellation()
+                let data = try await api.getJson(Self.personLibraryList, params: Self.personDayParams(personId, ymd, offset: offset))
                 let page = Self.parseMediaList(data, baseUrl: access.baseUrl).filter { $0.type == .photo }
                 if page.isEmpty { break }
                 out.append(contentsOf: page)
@@ -471,6 +477,7 @@ extension FnOsRepository {
             }
             if out.count >= limit { break }
         }
+        try Task.checkCancellation()
         let result = Array(Self.dedup(out).sorted { Self.newer($0, $1) }.prefix(limit))
         collectionCache[key] = result
         return result
@@ -791,26 +798,12 @@ extension FnOsRepository {
     }
 
     /// 收藏页聚合：NAS isCollect ∪ 本地星标，按 id 去重（对齐 Android LibraryData）。
-    func getFavorites(_ favorites: FavoritesStore) async throws -> [MediaItem] {
-        let pool = recentCache.isEmpty ? (try await getRecent()) : recentCache
+    func getFavorites(_ favorites: FavoritesStore, timeline: [MediaItem]) -> [MediaItem] {
         var seen = Set<String>()
-        return (pool + albumCache.values.flatMap { $0 } + collectionCache.values.flatMap { $0 })
+        return (timeline + albumCache.values.flatMap { $0 } + collectionCache.values.flatMap { $0 })
             .favoriteItems(favorites)
             .filter { seen.insert($0.id).inserted }
             .sorted { Self.newer($0, $1) }
-    }
-
-    // MARK: 搜索（纯客户端过滤）
-
-    func search(_ query: String) async throws -> [MediaItem] {
-        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return [] }
-        let pool = recentCache.isEmpty ? (try await getRecent(limit: 300)) : recentCache
-        return pool.filter { item in
-            item.title.lowercased().contains(q)
-                || Self.isoDate(item.dateTaken).contains(q)
-                || item.ext.lowercased() == q
-        }
     }
 
     // MARK: 小工具

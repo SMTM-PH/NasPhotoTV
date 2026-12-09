@@ -22,6 +22,7 @@ import kotlinx.coroutines.coroutineScope
 import org.json.JSONObject
 import java.io.File
 import java.time.LocalDate
+import java.time.LocalTime
 
 /**
  * ================= 飞牛相册数据源 =================
@@ -128,6 +129,12 @@ class FnOsMediaRepository(
      */
     override suspend fun getMedia(albumId: String): List<MediaItem> {
         albumCache[albumId]?.let { return it }
+        return refreshAlbumMedia(albumId)
+    }
+
+    /** 授权展示和详情重试必须重新向 NAS 确认这个相册仍可读取。 */
+    internal suspend fun refreshAlbumMedia(albumId: String): List<MediaItem> {
+        albumCache.remove(albumId)
         val collected = LinkedHashMap<String, MediaItem>()
         var offset = 0
         var total = -1
@@ -385,6 +392,7 @@ class FnOsMediaRepository(
         val extension = fileName.substringAfterLast('.', "").uppercase()
         val width = json.optInt("width", 0)
         val height = json.optInt("height", 0)
+        val captured = firstNonBlank(json, "dateTime", "photoDateTime", "createTime", "mtime").trim()
 
         return MediaItem(
             id = id.toString(),
@@ -396,9 +404,7 @@ class FnOsMediaRepository(
             thumbnailUrl = urls.thumbnailUrl,
             isLive = urls.liveUrl.isNotBlank(),
             liveUrl = urls.liveUrl,
-            dateTaken = parseDate(
-                firstNonBlank(json, "dateTime", "photoDateTime", "createTime", "mtime"),
-            ),
+            dateTaken = parseDate(captured),
             durationMs = MediaDuration.fromJson(json),
             sizeBytes = json.optLong("fileSize", 0L),
             resolution = if (width > 0 && height > 0) "${width}x${height}" else "",
@@ -407,6 +413,7 @@ class FnOsMediaRepository(
             extension = extension,
             filePath = firstNonBlank(json, "filePath", "path", "showFilePath"),
             location = parseFnOsPhotoLocation(json),
+            captureTime = parseCaptureTime(captured),
         )
     }
 
@@ -438,6 +445,13 @@ class FnOsMediaRepository(
         if (raw.isBlank()) return LocalDate.now()
         val head = raw.trim().take(10).replace(':', '-')
         return runCatching { LocalDate.parse(head) }.getOrDefault(LocalDate.now())
+    }
+
+    private fun parseCaptureTime(raw: String): LocalTime? {
+        val separator = raw.getOrNull(10)
+        if (separator != ' ' && separator != 'T') return null
+        val time = raw.drop(11).takeWhile { it.isDigit() || it == ':' || it == '.' }
+        return runCatching { LocalTime.parse(time) }.getOrNull()
     }
 
     private fun absolute(relative: String): String = absoluteUrl(relative, baseUrl)

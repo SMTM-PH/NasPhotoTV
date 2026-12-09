@@ -30,14 +30,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.nasphoto.tv.data.model.MediaItem
-import com.nasphoto.tv.data.model.MediaType
 import com.nasphoto.tv.data.model.pixelSize
 import com.nasphoto.tv.ui.common.MediaImage
 import com.nasphoto.tv.ui.theme.LocalTvPalette
@@ -84,50 +83,43 @@ internal fun CinemaBackdrop(item: MediaItem, modifier: Modifier = Modifier) {
 }
 
 /**
- * 一张背景、两项操作、一排缩略图。选中照片由 LibraryScreen 按 ID 保存，
+ * 选中内容由 LibraryScreen 按 ID 保存，
  * 聚焦缩略图只更新展示数据；显式导航请求才移动焦点。
  */
 @Composable
 internal fun ImmersiveHome(
     collections: List<HomeCollection>,
+    title: String,
+    emptyMessage: String,
     selectedIndex: Int,
     onSelect: (HomeCollection) -> Unit,
     lastZone: HomeFocusZone,
     onZoneChange: (HomeFocusZone) -> Unit,
-    onOpenCollection: (HomeCollection) -> Unit,
     onPlayCollection: (HomeCollection) -> Unit,
-    onOpenAlbumsTab: () -> Unit,
+    onOpenCollection: ((HomeCollection) -> Unit)?,
+    secondaryLabel: String?,
+    onSecondaryAction: () -> Unit,
+    onDownFromStrip: (() -> Unit)?,
     contentFocus: PendingFocus,
     onUpToTopBar: () -> Unit,
-    loading: Boolean = false,
-    error: String? = null,
-    showCollectionWaterfall: Boolean = false,
-    onBrowseAllCollections: () -> Unit = {},
-    onCloseCollectionWaterfall: () -> Unit = {},
+    loading: Boolean,
+    error: String?,
+    onRetry: () -> Unit,
 ) {
-    if (showCollectionWaterfall) {
-        HomeCollectionWaterfall(
-            collections = collections,
-            selectedIndex = selectedIndex,
-            onSelect = onSelect,
-            onOpenCollection = onOpenCollection,
-            contentFocus = contentFocus,
-            onUpToTopBar = onUpToTopBar,
-            onClose = onCloseCollectionWaterfall,
-        )
-        return
-    }
     if (collections.isEmpty()) {
         EmptyImmersiveHome(
-            onOpenAlbumsTab, contentFocus, onUpToTopBar, loading, error,
+            title, emptyMessage, secondaryLabel, onSecondaryAction, contentFocus, onUpToTopBar,
+            loading, error, onRetry, onZoneChange,
         )
         return
     }
     val safeIndex = selectedIndex.coerceIn(0, collections.lastIndex)
     val collection = collections[safeIndex]
-    val item = collection.cover
+    val showStrip = collections.size > 1
+    val canRetry = error != null && !loading
     val primaryRequester = remember { FocusRequester() }
-    val albumsRequester = remember { FocusRequester() }
+    val displayRequester = remember { FocusRequester() }
+    val retryRequester = remember { FocusRequester() }
     val thumbnailRequesters = remember { mutableMapOf<String, FocusRequester>() }
     fun thumbnailRequester(id: String) = thumbnailRequesters.getOrPut(id) { FocusRequester() }
     val stripState = rememberLazyListState(initialFirstVisibleItemIndex = (safeIndex - 1).coerceAtLeast(0))
@@ -152,12 +144,13 @@ internal fun ImmersiveHome(
             direct != null -> direct
             block?.first == BLOCK_CONTENT -> when (lastZone) {
                 HomeFocusZone.OPEN -> primaryRequester
-                HomeFocusZone.ALBUMS -> albumsRequester
-                else -> {
+                HomeFocusZone.ALBUMS, HomeFocusZone.SMART ->
+                    if (secondaryLabel != null) displayRequester else primaryRequester
+                HomeFocusZone.STRIP -> if (showStrip) {
                     stripState.scrollToItem((safeIndex - 1).coerceAtLeast(0))
                     withFrameMillis { }
                     thumbnailRequester(collection.id)
-                }
+                } else primaryRequester
             }
             else -> null
         }
@@ -173,7 +166,13 @@ internal fun ImmersiveHome(
         contentFocus.consume(token)
     }
     // 选中改变可滚动胶片条，但不会触发 requestFocus 或打断上方操作。
-    LaunchedEffect(collection.id) { scrollRowTo(stripState, safeIndex) }
+    LaunchedEffect(collection.id, showStrip) {
+        if (showStrip) scrollRowTo(stripState, safeIndex)
+    }
+    val onDownToStrip = if (showStrip) ::focusStrip else null
+    val onUpFromActions: () -> Unit = {
+        if (canRetry) retryRequester.requestFocus() else onUpToTopBar()
+    }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxWidth < 1500.dp || maxHeight < 720.dp
@@ -192,54 +191,44 @@ internal fun ImmersiveHome(
                         .padding(start = TvDimen.ScreenPadding, end = TvDimen.SpaceM)
                         .padding(top = if (compact) TvDimen.SpaceXs else TvDimen.SpaceXl),
                 ) {
-                    Text("客厅相册  /  飞牛 AI 智能分类",
-                        color = TvColor.Accent, style = typography.bodyMedium,
-                        fontWeight = FontWeight.Medium, letterSpacing = 0.35.sp)
-                    Spacer(Modifier.height(TvDimen.SpaceXs))
                     Text(collection.title, color = TvColor.TextPrimary,
                         style = typography.displayLarge, fontSize = titleSize,
                         lineHeight = titleSize * 1.14f,
                         maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.height(TvDimen.SpaceXs))
-                    Text(collection.subtitle, color = TvColor.TextSecondary,
-                        style = typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (!compact) {
-                        Spacer(Modifier.height(TvDimen.SpaceS))
-                        Text("AI 识别的事物与场景", color = TvColor.TextSecondary,
-                            fontSize = TvType.Body)
+                    if (collection.subtitle.isNotBlank()) {
+                        Spacer(Modifier.height(TvDimen.SpaceXs))
+                        Text(collection.subtitle, color = TvColor.TextSecondary,
+                            style = typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (canRetry) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("部分内容读取失败", color = TvColor.Warn, fontSize = TvType.Caption,
+                                modifier = Modifier.padding(end = TvDimen.SpaceS))
+                            DetailAction("重试", focusRequester = retryRequester,
+                                modifier = Modifier.verticalNav(onUpToTopBar, { primaryRequester.requestFocus() }),
+                                onClick = { primaryRequester.requestFocus(); onRetry() })
+                        }
                     }
                     Spacer(Modifier.height(if (compact) TvDimen.SpaceM else TvDimen.SpaceL))
                     Row(horizontalArrangement = Arrangement.spacedBy(TvDimen.SpaceM),
                         verticalAlignment = Alignment.CenterVertically) {
                         CinemaAction(
-                            label = "播放这个分类",
+                            label = "放映",
                             icon = Icons.Outlined.PlayArrow,
-                            primary = true, focusRequester = primaryRequester,
+                            focusRequester = primaryRequester,
                             onClick = { onPlayCollection(collection) },
-                            onFocus = { onZoneChange(HomeFocusZone.OPEN) }, onUp = onUpToTopBar,
-                            onDown = ::focusStrip,
+                            onFocus = { onZoneChange(HomeFocusZone.OPEN) },
+                            onUp = onUpFromActions,
+                            onDown = onDownToStrip,
                         )
-                        CinemaAction("浏览相册", Icons.Outlined.Collections, false, albumsRequester,
-                            onOpenAlbumsTab, { onZoneChange(HomeFocusZone.ALBUMS) }, onUpToTopBar, ::focusStrip)
+                        if (secondaryLabel != null) {
+                            CinemaAction(secondaryLabel, Icons.Outlined.Collections, displayRequester,
+                                onSecondaryAction, { onZoneChange(HomeFocusZone.ALBUMS) }, onUpFromActions, onDownToStrip)
+                        }
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(horizontal = TvDimen.ScreenPadding),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text("智能分类", color = TvColor.TextPrimary,
-                    style = if (compact) typography.titleLarge else typography.headlineMedium)
-                Spacer(Modifier.width(TvDimen.SpaceS))
-                Text("共 ${collections.size} 个分类", color = TvColor.TextSecondary, style = typography.bodyMedium)
-                Spacer(Modifier.weight(1f))
-                Text(
-                    "↓ 瀑布浏览",
-                    color = TvColor.Accent,
-                    style = typography.labelLarge,
-                    modifier = Modifier
-                        .background(TvColor.Surface, RoundedCornerShape(TvDimen.RadiusS))
-                        .padding(horizontal = TvDimen.SpaceS, vertical = TvDimen.SpaceXs / 2),
-                )
-            }
+            if (!showStrip) return@Column
             Spacer(Modifier.height(if (compact) TvDimen.SpaceXs else TvDimen.SpaceM))
             Box(Modifier.fillMaxWidth().padding(horizontal = TvDimen.ScreenPadding)
                 .clip(RoundedCornerShape(TvDimen.RadiusM)).background(TvColor.CinemaPanel)) {
@@ -260,33 +249,27 @@ internal fun ImmersiveHome(
                                 onZoneChange(HomeFocusZone.STRIP)
                                 onSelect(media)
                             } },
-                            onConfirm = { onOpenCollection(media) },
+                            onConfirm = { (onOpenCollection ?: onPlayCollection)(media) },
                             onUp = { primaryRequester.requestFocus() },
-                            onDown = {
-                                onZoneChange(HomeFocusZone.STRIP)
-                                onBrowseAllCollections()
-                            },
+                            onDown = onDownFromStrip,
                             modifier = Modifier.width(thumbnailWidth).height(thumbnailHeight)
-                                .semantics { this.selected = selected }
+                                .semantics(mergeDescendants = true) {
+                                    this.selected = selected
+                                    role = Role.Button
+                                }
                                 .clip(shape)
                                 .border(if (selected) 1.dp else 0.dp,
                                     if (selected) TvColor.Accent else Color.Transparent, shape),
                         ) {
                             Box(Modifier.fillMaxSize().blockPointer()) {
-                                MediaImage(media.cover.thumbnailUrl.ifBlank { media.cover.url }, media.title,
+                                MediaImage(media.cover.thumbnailUrl.ifBlank { media.cover.url }, null,
                                     Modifier.fillMaxSize(), targetWidth = 640)
-                                Row(
+                                Text(
+                                    media.title, color = TvColor.TextPrimary, style = typography.titleMedium,
                                     modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth()
                                         .background(TvColor.Bg.copy(alpha = 0.8f)).padding(TvDimen.SpaceXs),
-                                    horizontalArrangement = Arrangement.spacedBy(TvDimen.SpaceXs),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(media.title, color = TvColor.TextPrimary, style = typography.titleMedium,
-                                        modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (media.cover.type == MediaType.VIDEO) {
-                                        VideoBadge(formatDuration(media.cover.durationMs))
-                                    }
-                                }
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
@@ -299,15 +282,17 @@ internal fun ImmersiveHome(
 
 @Composable
 private fun CinemaAction(
-    label: String, icon: ImageVector, primary: Boolean, focusRequester: FocusRequester,
-    onClick: () -> Unit, onFocus: () -> Unit, onUp: () -> Unit, onDown: () -> Unit,
+    label: String, icon: ImageVector, focusRequester: FocusRequester,
+    onClick: () -> Unit, onFocus: () -> Unit, onUp: () -> Unit, onDown: (() -> Unit)? = null,
 ) {
     val shape = RoundedCornerShape(TvDimen.RadiusS)
     val background = if (LocalTvPalette.current.isLight) TvColor.Surface else TvColor.CinemaPanel
     TvFocusBox(focusRequester = focusRequester, cornerRadiusDp = 10,
         focusedScale = 1.025f, onConfirm = onClick, onUp = onUp, onDown = onDown,
         onFocusChanged = { if (it) onFocus() },
-        modifier = Modifier.height(TvDimen.ControlHeight).clip(shape)
+        modifier = Modifier.height(TvDimen.ControlHeight)
+            .semantics(mergeDescendants = true) { role = Role.Button }
+            .clip(shape)
             .background(background)
             .padding(horizontal = TvDimen.SpaceM)) { focused ->
         val contentColor = if (focused) TvColor.Accent else TvColor.TextPrimary
@@ -322,31 +307,58 @@ private fun CinemaAction(
 
 @Composable
 private fun EmptyImmersiveHome(
-    onOpenAlbums: () -> Unit,
+    title: String,
+    emptyMessage: String,
+    secondaryLabel: String?,
+    onSecondaryAction: () -> Unit,
     contentFocus: PendingFocus,
     onUp: () -> Unit,
     loading: Boolean,
     error: String?,
+    onRetry: () -> Unit,
+    onZoneChange: (HomeFocusZone) -> Unit,
 ) {
-    val requester = remember { FocusRequester() }
-    ConsumeBlockRequest(contentFocus, BLOCK_CONTENT) { requester }
+    val displayRequester = remember { FocusRequester() }
+    val retryRequester = remember { FocusRequester() }
+    val canRetry = error != null && !loading
+    ConsumeBlockRequest(contentFocus, BLOCK_CONTENT) {
+        when {
+            secondaryLabel != null -> displayRequester
+            canRetry -> retryRequester
+            else -> {
+                onUp()
+                null
+            }
+        }
+    }
     Column(Modifier.fillMaxSize().padding(TvDimen.ScreenPadding),
         verticalArrangement = Arrangement.Center) {
-        val title = when {
-            loading -> "正在读取回忆…"
-            error != null -> "暂时无法读取回忆"
-            else -> "还没有可展示的智能分类"
-        }
         Text(title, color = TvColor.TextPrimary, style = MaterialTheme.typography.displayLarge)
         Spacer(Modifier.height(TvDimen.SpaceS))
         Text(
-            error ?: if (loading) "也可以先浏览图库或相册。" else "请在飞牛相册中开启 AI 识别，识别结果会自动出现在这里。",
+            when {
+                loading -> "正在加载…"
+                error != null -> error
+                else -> emptyMessage
+            },
             color = TvColor.TextSecondary, fontSize = TvType.Body,
         )
         Spacer(Modifier.height(TvDimen.SpaceM))
-        CinemaAction("浏览相册", Icons.Outlined.Collections, true, requester,
-            onOpenAlbums, {}, onUp, {})
+        Row(horizontalArrangement = Arrangement.spacedBy(TvDimen.SpaceM)) {
+            if (secondaryLabel != null) {
+                CinemaAction(secondaryLabel, Icons.Outlined.Collections, displayRequester,
+                    onSecondaryAction, { onZoneChange(HomeFocusZone.ALBUMS) }, onUp)
+            }
+            if (canRetry) {
+                DetailAction("重试", focusRequester = retryRequester, modifier = Modifier.verticalNav(onUp = onUp),
+                    onClick = {
+                        if (secondaryLabel != null) displayRequester.requestFocus() else onUp()
+                        onRetry()
+                    })
+            }
+        }
     }
 }
 
-internal enum class HomeFocusZone { OPEN, ALBUMS, STRIP }
+// SMART 保留给仍保存着旧版「浏览全部」焦点的 Activity 状态。
+internal enum class HomeFocusZone { OPEN, ALBUMS, STRIP, SMART }

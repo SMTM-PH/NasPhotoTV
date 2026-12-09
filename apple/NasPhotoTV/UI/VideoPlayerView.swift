@@ -14,6 +14,10 @@ struct VideoPlayerView: View {
 
     @StateObject private var model = VideoPlayerModel()
     @ObservedObject private var settings = AppSettings.shared
+    @Environment(\.nasTransport) private var transport
+    @FocusState private var errorFocus: ErrorAction?
+
+    private enum ErrorAction: Hashable { case retry, next, close }
 
     @State private var index = 0
     @State private var controlsVisible = true
@@ -88,6 +92,7 @@ struct VideoPlayerView: View {
         }
         .onChange(of: index) { _ in loadCurrent() }
         .onMoveCommand { direction in
+            guard model.error == nil else { return }
             switch direction {
             case .left:
                 model.seek(-10)
@@ -103,6 +108,7 @@ struct VideoPlayerView: View {
             }
         }
         .onPlayPauseCommand {
+            guard model.error == nil else { return }
             model.togglePlayPause()
             showControls()
         }
@@ -215,30 +221,36 @@ struct VideoPlayerView: View {
                 .font(.system(size: Tv.Font.body))
                 .foregroundColor(Tv.Color.textSecondary)
                 .multilineTextAlignment(.center)
-            Text(
-                index < items.count - 1
-                    ? "按遥控器「下一个」跳到下一个（第 \(index + 1) / \(items.count) 个）"
-                    : "已经是最后一个（第 \(index + 1) / \(items.count) 个），按 BACK 返回",
-            )
-            .font(.system(size: Tv.Font.caption))
-            .foregroundColor(Tv.Color.textTertiary)
-            if index < items.count - 1 {
-                Button("下一个") { step(1) }
-                    .buttonStyle(.plain)
-                    .foregroundColor(Tv.Color.accent)
+            HStack(spacing: Tv.Dimen.spaceM) {
+                errorButton("重试", action: .retry, perform: loadCurrent)
+                if index < items.count - 1 {
+                    errorButton("下一条", action: .next) { step(1) }
+                }
+                errorButton("返回", action: .close, perform: onClose)
             }
         }
-        .padding(.horizontal, 64)
+        .padding(.horizontal, Tv.Dimen.screenPadding)
+        .defaultFocus($errorFocus, .retry)
+    }
+
+    private func errorButton(_ title: String, action: ErrorAction, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            Text(title)
+                .font(.system(size: Tv.Font.body, weight: .semibold))
+                .padding(Tv.Dimen.spaceM)
+                .background(Tv.Color.surface, in: RoundedRectangle(cornerRadius: Tv.Dimen.radiusM))
+        }
+        .buttonStyle(TvRemoteButtonStyle())
+        .focused($errorFocus, equals: action)
+        .tvFocus(errorFocus == action)
     }
 
     // MARK: - 动作
 
     private func loadCurrent() {
-        guard let item = current else { return }
+        guard let item = current, let transport else { return }
         rotation = settings.playback.rotation
-        var headers: [String: String] = [:]
-        if let token = FnOsTransport.shared.token { headers["AccessToken"] = token }
-        model.load(item, headers: headers, loop: settings.playback.loopMode)
+        model.load(item, transport: transport, loop: settings.playback.loopMode)
         showControls()
     }
 
@@ -293,7 +305,7 @@ final class VideoPlayerModel: ObservableObject {
     private var sizeObservation: NSKeyValueObservation?
     private var loopMode = false
 
-    func load(_ item: MediaItem, headers: [String: String], loop: Bool) {
+    func load(_ item: MediaItem, transport: FnOsTransport, loop: Bool) {
         cleanup()
         loopMode = loop
         error = nil
@@ -306,8 +318,9 @@ final class VideoPlayerModel: ObservableObject {
             error = "视频地址无效"; buffering = false; return
         }
         var options: [String: Any] = [:]
-        if !headers.isEmpty { options["AVURLAssetHTTPHeaderFieldsKey"] = headers }
-        if let cookies = HTTPCookieStorage.shared.cookies(for: url), !cookies.isEmpty {
+        if let token = transport.token { options["AVURLAssetHTTPHeaderFieldsKey"] = ["AccessToken": token] }
+        let cookies = transport.cookies(for: url)
+        if !cookies.isEmpty {
             options["AVURLAssetHTTPCookiesKey"] = cookies
         }
         let asset = AVURLAsset(url: url, options: options)

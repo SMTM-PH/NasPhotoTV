@@ -20,40 +20,45 @@ import com.nasphoto.tv.data.model.MediaItem
  * [ids] 是不可变集合 + Compose 快照状态：UI 读它就会在切换时重组，
  * 也可以直接当成 `remember` 的 key 用。
  *
- * 多账号：星标按账号隔离（key 前缀 `ids_<accountId>`）。照片 id 在不同账号下会撞
- * （同一台 NAS 的自增 id 空间是共享的），不隔离的话 B 账号会看到 A 账号的星标。
+ * 多账号：按 NAS 与账号身份分区。旧版按本机账号槽位保存的星标在首次打开该槽位时迁移。
  */
 object FavoritesStore {
     private const val PREFS = "nas_photo_tv_favorites"
     private const val KEY_IDS = "ids"
+    private const val KEY_LEGACY_CLAIMED = "legacy_ids_claimed"
     private fun keyFor(accountId: String) = if (accountId.isBlank()) KEY_IDS else "ids_$accountId"
 
     var ids: Set<String> by mutableStateOf(emptySet())
         private set
 
     /** 当前星标属于哪个账号（toggle 时按它写回，避免写到别人的分区里） */
-    private var scopeAccountId: String = ""
+    private var scopeKey: String = KEY_IDS
 
     /** 启动时恢复：优先读单账号时代的旧 key，账号加载完成后会被 [load] 覆盖 */
     fun restore() {
         ids = prefs()?.getStringSet(KEY_IDS, emptySet()).orEmpty().toSet()
-        scopeAccountId = ""
+        scopeKey = KEY_IDS
     }
 
     /** 换账号（或首次进入）时切到该账号的星标分区 */
-    fun load(accountId: String) {
-        scopeAccountId = accountId
+    fun load(accountId: String, ownerKey: String? = null) {
+        val accountKey = keyFor(accountId)
+        scopeKey = ownerKey?.let { "owner_$it" } ?: accountKey
         val p = prefs()
-        val scoped = p?.getStringSet(keyFor(accountId), null)
-        if (scoped != null) {
-            ids = scoped.toSet()
+        val scoped = p?.getStringSet(scopeKey, null)
+        if (scoped != null || ownerKey == null || p == null) {
+            ids = scoped.orEmpty().toSet()
             return
         }
-        // 第一次按账号分区：把单账号时代攒下的星标搬给当前账号，用户的收藏不会凭空消失。
-        // 只在 scoped key 完全不存在时搬一次（值为空集也算「已经搬过」，不会重复覆盖）。
-        val legacy = p?.getStringSet(KEY_IDS, emptySet()).orEmpty()
-        ids = legacy.toSet()
-        if (legacy.isNotEmpty()) p?.edit()?.putStringSet(keyFor(accountId), legacy)?.apply()
+        val slotClaimed = "claimed_$accountKey"
+        val oldAccountIds = if (p.getBoolean(slotClaimed, false)) null else p.getStringSet(accountKey, null)
+        val oldGlobalIds = if (p.getBoolean(KEY_LEGACY_CLAIMED, false)) null else p.getStringSet(KEY_IDS, null)
+        ids = (oldAccountIds ?: oldGlobalIds).orEmpty().toSet()
+        p.edit()
+            .putStringSet(scopeKey, ids)
+            .putBoolean(slotClaimed, true)
+            .putBoolean(KEY_LEGACY_CLAIMED, true)
+            .apply()
     }
 
     fun isFavorite(id: String): Boolean = id in ids
@@ -64,7 +69,7 @@ object FavoritesStore {
     }
 
     private fun persist() {
-        prefs()?.edit()?.putStringSet(keyFor(scopeAccountId), ids)?.apply()
+        prefs()?.edit()?.putStringSet(scopeKey, ids)?.apply()
     }
 
     private fun prefs(): android.content.SharedPreferences? {

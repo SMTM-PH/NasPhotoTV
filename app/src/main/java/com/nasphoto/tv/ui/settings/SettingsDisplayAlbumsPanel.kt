@@ -102,14 +102,14 @@ internal fun SettingsDisplayAlbumsPanel(store: SettingsStore, onClose: () -> Uni
             }
         },
     ) {
-        PanelTitle("客厅展示相册", "用于首页回忆和屏保 · 已选 $selectedCount 个")
+        PanelTitle("客厅展示相册", "用于照片屏保 · 已选 $selectedCount 个")
         Spacer(Modifier.height(TvDimen.SpaceS))
         Text(
             when {
                 accountId.isBlank() || store.nas.account(accountId) == null -> "请先配置 NAS 账号，再选择可展示的相册。"
                 albums.isEmpty() -> "当前账号暂无可选相册。返回刷新媒体库后再试。"
                 unavailableCount > 0 -> "$unavailableCount 个已选相册暂不可用，不会展示其中的照片。"
-                else -> "仅展示勾选的相册。未选择时，首页回忆和屏保不会显示照片。"
+                else -> "照片屏保只展示勾选的相册。"
             },
             fontSize = TvType.Caption, color = TvColor.TextSecondary,
         )

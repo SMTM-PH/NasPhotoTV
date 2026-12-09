@@ -432,6 +432,37 @@ fun EmptyState(
     }
 }
 
+@Composable
+internal fun LibraryRetryNotice(
+    message: String,
+    focusRequester: FocusRequester,
+    onRetry: () -> Unit,
+    onUp: () -> Unit,
+    modifier: Modifier = Modifier,
+    onDown: (() -> Unit)? = null,
+) {
+    Row(
+        modifier.fillMaxWidth().padding(horizontal = TvDimen.ScreenPadding, vertical = TvDimen.SpaceXs),
+        horizontalArrangement = Arrangement.spacedBy(TvDimen.SpaceM),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            message,
+            color = TvColor.Warn,
+            fontSize = TvType.Caption,
+            modifier = Modifier.weight(1f),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        DetailAction(
+            label = "重试",
+            focusRequester = focusRequester,
+            modifier = Modifier.verticalNav(onUp = onUp, onDown = onDown),
+            onClick = onRetry,
+        )
+    }
+}
+
 /** 行内小空状态（放在 LazyRow 位置，高度较矮） */
 @Composable
 fun RowEmptyState(text: String, modifier: Modifier = Modifier) {

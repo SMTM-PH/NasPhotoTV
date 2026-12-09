@@ -15,9 +15,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -226,6 +228,25 @@ fun TextEntryOverlay(
     // 遥控器按键就跑到遮罩底下的页面去了。Dialog 是独立窗口，底层收不到按键事件。
     TextEntryDialog(onCancel) {
         val keyboard = LocalSoftwareKeyboardController.current
+        val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        var imeWasVisible by remember { mutableStateOf(false) }
+
+        fun returnToKeys() {
+            keyboard?.hide()
+            rootFocus.requestFocus()
+        }
+
+        LaunchedEffect(imeFieldFocused, imeVisible) {
+            when {
+                !imeFieldFocused -> imeWasVisible = false
+                imeVisible -> imeWasVisible = true
+                imeWasVisible -> {
+                    // 系统键盘可能先消费返回键，只发出收起变化。
+                    imeWasVisible = false
+                    rootFocus.requestFocus()
+                }
+            }
+        }
         DisposableEffect(keyboard) {
             onDispose { keyboard?.hide() }
         }
@@ -243,8 +264,7 @@ fun TextEntryOverlay(
                         event.key == Key.Back || event.key == Key.Escape ->
                             if (imeFieldFocused) {
                                 // 第一层 BACK：退出系统输入法模式（顺带收起 IME），不关浮层
-                                keyboard?.hide()
-                                runCatching { rootFocus.requestFocus() }
+                                returnToKeys()
                                 true
                             } else {
                                 onCancel()
@@ -256,8 +276,7 @@ fun TextEntryOverlay(
                             Key.DirectionCenter, Key.Enter, Key.NumPadEnter,
                             -> {
                                 // 任意导航键 = 回到自绘键盘光标模式
-                                keyboard?.hide()
-                                runCatching { rootFocus.requestFocus() }
+                                returnToKeys()
                                 true
                             }
 
@@ -538,7 +557,7 @@ private fun VirtualKeyChip(
             text = label,
             fontSize = 18.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) TvColor.Bg else TvColor.TextPrimary,
+            color = if (selected) TvColor.InkOnAccent else TvColor.TextPrimary,
             maxLines = 1,
         )
     }

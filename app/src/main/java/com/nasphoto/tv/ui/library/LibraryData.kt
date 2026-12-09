@@ -15,6 +15,7 @@ import com.nasphoto.tv.ui.AppRoute
 import com.nasphoto.tv.ui.LibraryState
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 
 /**
@@ -28,7 +29,7 @@ import java.util.Locale
  * 媒体库页面。枚举顺序用于保留 selectedTabIndex 的兼容性，展示顺序由导航配置决定。
  */
 enum class LibraryTab(val label: String) {
-    ALL("回忆"),
+    ALL("首页"),
     CHRONO("图库"),
     ALBUMS("相册"),
     FOLDER("文件夹"),
@@ -36,6 +37,8 @@ enum class LibraryTab(val label: String) {
     RECENT("最近拍摄"),
     SMART("收藏"),
     PLACES("地点"),
+    FIND("找照片"),
+    MEDIA_TYPES("媒体类型"),
 }
 
 /** 一次横向行的数据模型：标题 + 媒体列表（用于「最近添加」等） */
@@ -174,52 +177,41 @@ private fun chronoCover(items: List<MediaItem>): String =
         ?.let { it.thumbnailUrl.ifBlank { it.url } }
         ?: ""
 
-/**
- * ================= 回忆（Memories） =================
- *
- * 不依赖 NAS 的人脸/地点识别：从已加载的时间线里派生两类回忆，
- * 返回的结构就是 [ChronoBucket]，直接复用时间线卡片。
- *  - 往年今日：同月同日、更早年份
- *  - 往年这个月：同月、更早年份（已出现在「今天」的年份不重复）
- *
- * 没有匹配时返回空列表，UI 不该编造内容。
- */
+private const val ON_THIS_DAY_WINDOW_DAYS = 7L
+
+/** 将周年日期前后各七天内的往年照片归入对应周年，最近一年优先。 */
 fun buildMemories(items: List<MediaItem>, today: LocalDate = LocalDate.now()): List<ChronoBucket> {
-    val past = items.filter { it.dateTaken.year < today.year }
-    if (past.isEmpty()) return emptyList()
-
-    val out = LinkedHashMap<String, ChronoBucket>()
-    val sameMonth = past.filter { it.dateTaken.monthValue == today.monthValue }
-
-    sameMonth
-        .filter { it.dateTaken.dayOfMonth == today.dayOfMonth }
-        .groupBy { it.dateTaken.year }
-        .entries.sortedByDescending { it.key }
-        .forEach { (year, list) ->
-            out["mem-today-$year"] = ChronoBucket(
+    return items.asSequence()
+        .filter { it.type == MediaType.PHOTO && it.dateTaken.year < today.year }
+        .mapNotNull { item ->
+            val date = item.dateTaken
+            val year = sequenceOf(date.year, date.year - 1, date.year + 1)
+                .filter { it < today.year }
+                .firstOrNull { candidate ->
+                    ChronoUnit.DAYS.between(today.withYear(candidate), date) in
+                        -ON_THIS_DAY_WINDOW_DAYS..ON_THIS_DAY_WINDOW_DAYS
+                }
+            year?.let { it to item }
+        }
+        .distinctBy { (_, item) -> item.id }
+        .groupBy({ it.first }, { it.second })
+        .toSortedMap(reverseOrder())
+        .map { (year, photos) ->
+            val list = photos.sortedWith(compareByDescending<MediaItem> { it.dateTaken }
+                .thenByDescending { it.captureTime })
+            val firstDate = list.last().dateTaken
+            val lastDate = list.first().dateTaken
+            val start = "${firstDate.monthValue} 月 ${firstDate.dayOfMonth} 日"
+            val range = if (firstDate == lastDate) start
+                else "$start – ${lastDate.monthValue} 月 ${lastDate.dayOfMonth} 日"
+            ChronoBucket(
                 key = "mem-today-$year",
-                title = "$year 年的今天",
-                subtitle = "${today.monthValue} 月 ${today.dayOfMonth} 日 · ${countText(list)}",
+                title = "$year 年这几天",
+                subtitle = "$range · ${countText(list)}",
                 coverUrl = chronoCover(list),
                 items = list,
             )
         }
-
-    sameMonth
-        .groupBy { it.dateTaken.year }
-        .entries.sortedByDescending { it.key }
-        .forEach { (year, list) ->
-            if ("mem-today-$year" in out) return@forEach
-            out["mem-month-$year"] = ChronoBucket(
-                key = "mem-month-$year",
-                title = "$year 年 ${today.monthValue} 月",
-                subtitle = countText(list),
-                coverUrl = chronoCover(list),
-                items = list,
-            )
-        }
-
-    return out.values.toList()
 }
 
 /** 普通相册（文件夹/回忆/收藏等非智能相册） */
