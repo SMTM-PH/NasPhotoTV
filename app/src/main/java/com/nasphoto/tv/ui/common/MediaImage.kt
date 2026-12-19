@@ -123,6 +123,7 @@ object NasImageLoader {
             // ImageDecoder 生成 Config.HARDWARE 位图，正好踩中这个厂商 bug。
             // 关掉硬件位图改用软件位图：解码/绘制略耗 CPU，但不会再让整个进程闪退。
             .allowHardware(false)
+            .allowRgb565(Build.VERSION.SDK_INT == 23)
             .crossfade(true)
             .build()
             .also { instance = it }

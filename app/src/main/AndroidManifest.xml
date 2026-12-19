@@ -10,9 +10,8 @@
     <!--
       leanback 声明为「可选」而不是「必需」：
        - Android TV / Google TV 仍然通过 LEANBACK_LAUNCHER 正常进入，横屏 D-Pad 交互不变；
-       - 不少国产 Android 7.x 电视盒子 / 老平板并不实现 android.software.leanback 特性，
+       - 部分 Android 6.0 / 7.x 电视盒子和老平板并不实现 android.software.leanback 特性，
          required=true 会让应用市场和部分安装器直接过滤掉安装包（用户反馈「装不上 7.0」的主因）。
-         minSdk 24 已覆盖 Android 7.0/7.1，这里放开特性声明即可兼容这类设备。
       touchscreen 同样非必需（遥控器操作）。
     -->
     <uses-feature
@@ -24,7 +23,7 @@
     <!--
       Activity 是 landscape，aapt 会自动推导出一个 required 的
       android.hardware.screen.landscape 特性并过滤掉竖屏设备。
-      显式声明为非必需，让老平板 / 手机类 Android 7.x 设备也能安装；
+      显式声明为非必需，让老平板和手机类设备也能安装；
       运行时仍由 screenOrientation="landscape" 强制横屏。
     -->
     <uses-feature
@@ -36,6 +35,7 @@
         android:banner="@drawable/app_banner"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:largeHeap="@bool/legacy_photo_heap"
         android:supportsRtl="true"
         android:theme="@style/Theme.NasPhotoTV"
         android:usesCleartextTraffic="true">
@@ -52,6 +52,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Android 6 的安装会话仅接收系统通过应用内 PendingIntent 返回的结果。 -->
+        <receiver android:name=".data.UpdateInstallReceiver" android:exported="false" />
 
         <!-- 在线更新：把私有 cache 里的 APK 以 content:// 交给系统安装器 -->
         <provider

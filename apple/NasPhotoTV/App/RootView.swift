@@ -17,6 +17,7 @@ struct RootView: View {
                     FavoritesStore.shared.clear()
                     self.repository = nil
                 }
+                .id(ObjectIdentifier(repository))
                 .environment(\.nasTransport, repository.transport)
             } else {
                 ConnectView(settings: settings, allowAutoReconnect: allowAutoReconnect) { repo in

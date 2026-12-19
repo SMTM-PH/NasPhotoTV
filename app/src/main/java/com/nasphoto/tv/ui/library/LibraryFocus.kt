@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -50,6 +51,59 @@ import com.nasphoto.tv.ui.theme.tvFocusRing
 /** 区块 id：顶栏 Tab / 主内容。Tab 下移时通过区块请求让页面决定落点 */
 const val BLOCK_TOP = 0
 const val BLOCK_CONTENT = 1
+
+/** 只登记挂载中的卡片，插入年份或置顶改变位置后仍按 ID 寻址。 */
+@Composable
+internal fun rememberCardRequester(id: String, attached: MutableMap<String, FocusRequester>): FocusRequester {
+    val requester = remember { FocusRequester() }
+    DisposableEffect(id, requester) {
+        attached[id] = requester
+        onDispose { if (attached[id] === requester) attached.remove(id) }
+    }
+    return requester
+}
+
+/** 等待刚滚入视口的卡片挂载，再按 ID 请求焦点。 */
+internal suspend fun focusWhenAttached(requester: () -> FocusRequester?) {
+    repeat(4) {
+        withFrameMillis { }
+        val target = requester() ?: return@repeat
+        if (runCatching { target.requestFocus() }.isSuccess) return
+    }
+}
+
+/** 相册和媒体网格共用。先滚动到实际条目（可能包含年份标题），再按 ID 找挂载的卡片。 */
+@Composable
+internal fun rememberGridRequesters(
+    pending: PendingFocus,
+    grid: LazyGridState,
+    cardId: String?,
+    gridIndex: Int,
+    columns: Int,
+    bottomInset: Int,
+    fallback: FocusRequester? = null,
+): MutableMap<String, FocusRequester> {
+    val attached = remember { mutableMapOf<String, FocusRequester>() }
+    val token = pending.token
+    LaunchedEffect(token, cardId, gridIndex, columns, fallback) {
+        val direct = pending.direct
+        if (pending.block?.first == BLOCK_CONTENT || direct != null) {
+            when {
+                direct != null -> focusWhenAttached { direct }
+                cardId != null -> {
+                    if (grid.layoutInfo.visibleItemsInfo.none { it.index == gridIndex }) {
+                        grid.scrollToItem(gridIndex)
+                    }
+                    focusWhenAttached { attached[cardId] }
+                }
+                fallback != null -> focusWhenAttached { fallback }
+            }
+            pending.consume(token)
+        }
+        if (cardId != null) scrollGridTo(grid, gridIndex, columns, bottomInset)
+    }
+    return attached
+}
 
 /**
  * 焦点落点请求：

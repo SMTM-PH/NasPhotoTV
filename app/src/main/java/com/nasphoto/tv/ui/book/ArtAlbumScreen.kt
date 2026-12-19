@@ -41,7 +41,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -75,13 +74,12 @@ import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
 import com.nasphoto.tv.ui.common.MediaImage
 import com.nasphoto.tv.ui.common.MediaPlaceholder
+import com.nasphoto.tv.ui.common.rememberBackgroundState
 import com.nasphoto.tv.ui.library.TvFocusBox
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
 import com.nasphoto.tv.ui.theme.TvImage
 import com.nasphoto.tv.ui.theme.TvType
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.YearMonth
 
@@ -92,9 +90,7 @@ fun ArtAlbumScreen(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val books by produceState<List<YearBook>?>(null, photos) {
-        value = withContext(Dispatchers.Default) { assembleBooks(photos) }
-    }
+    val books by rememberBackgroundState(photos) { assembleBooks(photos) }
     var openYear by rememberSaveable { mutableStateOf<Int?>(null) }
     var lastYear by rememberSaveable { mutableStateOf<Int?>(null) }
     var monthIndex by rememberSaveable { mutableIntStateOf(0) }

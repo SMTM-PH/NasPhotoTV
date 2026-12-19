@@ -55,6 +55,10 @@ data class LibraryState(
     val ownerAccountId: String = "",
     val timelineLoading: Boolean = false,
     val timelineError: String? = null,
+    /** 时间线索引先于媒体返回，年份菜单可以直接请求尚未加载的年份。 */
+    val timelineYears: List<Int> = emptyList(),
+    val timelineLoadedYears: Set<Int> = emptySet(),
+    val timelineFailedYears: Set<Int> = emptySet(),
     val albumsLoaded: Boolean = true,
     val albumsError: String? = null,
     val smartAlbumsLoaded: Boolean = true,

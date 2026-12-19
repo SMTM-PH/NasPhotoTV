@@ -20,8 +20,8 @@
 | 两步验证（2FA 动态码） | ✅ | 同一 WebSocket 会话转正，不重新握手 |
 | 自签证书 TOFU | ✅ | 首次信任叶子证书 SHA-256，指纹按 host 存 UserDefaults |
 | 局域网自动发现 NAS | ✅ | /24 逐 IP 探测 TCP 5667（350ms 超时）+ TLS 证书主题含 `fnOS` 判定 |
-| 图库（全库按年份） | ✅ | 读取 `gallery/timeline` 后按年分页校验数量，必要时按天补齐。进入「查找」可按文件名、日期、格式检索，并按年份和照片／视频筛选 |
-| 相册（自己的 + 分享给我的） | ✅ | `album/list` + `album_grant/list_to_me` 去重合并 |
+| 图库（全库按年份） | ✅ | 先显示时间线年份与总数，优先请求选中年份，后台继续加载其他年份。按年分页校验，必要时按天补齐 |
+| 相册（自己的 + 分享给我的） | ✅ | 两个列表独立翻页与重试，按相册 ID 合并。大相册可分批继续加载 |
 | 文件夹 | ✅ | 根目录、子目录与媒体分别请求，按进入的层级加载，并批量获取该层封面 |
 | 人物 | ✅ | `ai-person/list` + 按天时间线逐日翻页拉全（对齐 Android 1.2.3 修复）+ 屏保人物照片池 |
 | 智能分类（场景事物） | ✅ | `ai-smart-rec/categories` + `magic-search/do` 语义搜索，旧版响应走 `gallery/getOne` 补全 |
@@ -45,7 +45,10 @@
 
 ### 查找、重试与展示范围
 
-- 查找使用当前已完整加载的时间线。文件名、日期和格式可以与年份、照片／视频筛选组合。打开媒体后返回，保留原查询与卡片位置。刷新失败时保留上次加载的当前账号图库，并提供原地重试。
+- 图库和查找可优先打开指定年份。文件名、日期和格式可叠加年份及照片／视频筛选。查询范围还没读完时，界面显示已加载数、总数或重试入口。只有对应年份或全部年份完成后才提示无匹配。打开媒体后返回，保留原查询与卡片位置。
+- 相册页分别读取「我的相册」和「共享相册」，按原始条数翻页并按 ID 去重。共享读取失败时，个人相册仍可打开。点「重试」继续未读完的部分，点「刷新」从头核对两份列表并清除旧展示内容。
+- NAS 明确拒绝访问某本相册时，应用会退出该册详情，移除封面及其展示照片，停止使用旧照片的屏保和回顾。重新取得权限后，在相册页选择「刷新」即可重新核对。
+- 单册每批读取最多约 20,000 行或 500 次请求，达到上限可选「继续加载」。遇到整页重复、数量不符或中途断网时保留已读项目并提示未读完。屏保和家庭回顾另行读取已授权相册，单册自动读取最多 1,000 页，超限或未读完整时显示失败，避免展示未确认的内容。
 - 相册、人物、地点、目录、智能分类和集合详情分别显示加载中、空态或读取失败。读取失败时可留在原页重试。连接页「进入相册」会验证凭据，需要动态码时停在连接页完成验证。
 - 「设置 → 屏保 → 客厅展示相册」保存当前 NAS 和账号的展示选择。家庭回顾仅用其中往年的照片，优先匹配月日，再匹配同月。更改选择后会清除旧预览并重新读取，使用飞牛智能分类浏览时仍可单独打开其集合。
 - 断开连接后，下次登录使用独立的令牌、会话 cookie 和缩略图缓存。旧版只按用户名保存的本地收藏原记录保留，当前收藏列表使用带 NAS 地址的新分区。
@@ -70,6 +73,8 @@ apple/
     ├── Data/
     │   ├── Models.swift           # MediaItem / Album / Person / NasFolder / 会话与挑战模型
     │   ├── FnOsRepository.swift   # 图库/相册/人物/文件夹/智能分类/收藏（分页拉全 + 去重）
+    │   ├── AlbumPaging.swift      # 相册分页、计数与游标
+    │   ├── GalleryTimeline.swift  # 年份清单、请求调度与部分结果
     │   ├── GalleryFilter.swift    # 当前时间线上的查找和筛选
     │   ├── FamilyReview.swift     # 以授权照片生成往年回顾
     │   ├── AppSettings.swift      # 连接配置 + 屏保/播放偏好（UserDefaults / JSON）
@@ -104,6 +109,19 @@ xcrun simctl boot "Apple TV 4K (4th generation)"
 xcrun simctl install booted /tmp/NasPhotoTV.app
 xcrun simctl launch booted com.nasphoto.tv.apple
 ```
+
+### 本地分页与年份检查
+
+在仓库根目录执行以下命令。使用合成响应检查分页、数量、跨页重复、批次续读、年份优先级、筛选与过期结果隔离，全程无需 NAS。
+
+```bash
+check_dir="$(mktemp -d)"
+swiftc apple/NasPhotoTV/Core/Json.swift \
+  apple/NasPhotoTV/Data/{Models,GalleryFilter,GalleryTimeline,AlbumPaging}.swift \
+  apple/Tests/ProgressiveLibraryTests.swift -o "$check_dir/check" && "$check_dir/check"
+```
+
+真机与真实 NAS 验收按 [A-01 至 Y-03](../docs/acceptance.md) 单独记录。
 
 ### Release 与真机分发
 

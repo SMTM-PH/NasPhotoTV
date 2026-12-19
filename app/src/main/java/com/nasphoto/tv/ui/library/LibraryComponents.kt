@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
@@ -252,6 +253,7 @@ fun AlbumCard(
     onDown: (() -> Unit)? = null,
     /** 覆盖卡片第二行文字（文件夹视图用「N 个子文件夹」）；null = 沿用媒体计数逻辑 */
     secondaryText: String? = null,
+    pinned: Boolean = false,
 ) {
     TvFocusBox(
         focusRequester = focusRequester, cornerRadiusDp = 16,
@@ -262,6 +264,18 @@ fun AlbumCard(
         Column(Modifier.fillMaxSize().blockPointer()) {
             Box(Modifier.fillMaxWidth().weight(1f)) {
                 MediaImage(coverUrl, album.name, Modifier.fillMaxSize(), targetWidth = TvImage.AlbumCoverPx)
+                if (pinned) {
+                    Row(
+                        Modifier.padding(TvDimen.SpaceS)
+                            .background(TvColor.BgElevated, RoundedCornerShape(TvDimen.RadiusS))
+                            .padding(TvDimen.SpaceXs),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(TvDimen.SpaceXs),
+                    ) {
+                        Icon(Icons.Filled.PushPin, null, tint = TvColor.Accent, modifier = Modifier.size(TvDimen.IconSize))
+                        Text("已置顶", color = TvColor.TextPrimary, fontSize = TvType.Caption)
+                    }
+                }
                 if (album.isSmart && album.type != AlbumType.SMART_PLACE) Text(smartGroupTitle(album.type), color = TvColor.TextPrimary,
                     fontSize = TvType.Caption,
                     modifier = Modifier.padding(TvDimen.SpaceS).clip(RoundedCornerShape(TvDimen.RadiusS))
@@ -544,7 +558,10 @@ fun AlbumDetailHeader(
     playRequester: FocusRequester? = null,
     slideshowSettingsAction: (() -> Unit)? = null,
     slideshowSettingsRequester: FocusRequester? = null,
+    pinned: Boolean = false,
+    onTogglePin: (() -> Unit)? = null,
 ) {
+    val pinRequester = remember { FocusRequester() }.takeIf { onTogglePin != null }
     Row(
         modifier
             .fillMaxWidth()
@@ -558,7 +575,7 @@ fun AlbumDetailHeader(
             onFocusChanged = onBackFocusChanged,
             onConfirm = onBack,
             modifier = Modifier
-                .focusProperties { if (playRequester != null) right = playRequester }
+                .focusProperties { (playRequester ?: pinRequester)?.let { right = it } }
                 .clip(CircleShape)
                 .background(TvColor.Surface)
                 .verticalNav(onDown = onDown)
@@ -593,15 +610,15 @@ fun AlbumDetailHeader(
             fontSize = TvType.Caption,
             maxLines = 1,
         )
+        if (playAction != null || onTogglePin != null) Spacer(Modifier.weight(1f, fill = true))
         if (playAction != null) {
-            Spacer(Modifier.weight(1f, fill = true))
             DetailAction(
                 "播放此相册",
                 focusRequester = playRequester,
                 modifier = Modifier
                     .focusProperties {
                         if (backFocusRequester != null) left = backFocusRequester
-                        if (slideshowSettingsRequester != null) right = slideshowSettingsRequester
+                        (slideshowSettingsRequester ?: pinRequester)?.let { right = it }
                     }
                     .verticalNav(onDown = onDown),
                 onClick = playAction,
@@ -612,11 +629,25 @@ fun AlbumDetailHeader(
                     "放映设置",
                     focusRequester = slideshowSettingsRequester,
                     modifier = Modifier
-                        .focusProperties { if (playRequester != null) left = playRequester }
+                        .focusProperties {
+                            if (playRequester != null) left = playRequester
+                            if (pinRequester != null) right = pinRequester
+                        }
                         .verticalNav(onDown = onDown),
                     onClick = slideshowSettingsAction,
                 )
             }
+        }
+        if (onTogglePin != null) {
+            Spacer(Modifier.width(TvDimen.SpaceS))
+            DetailAction(
+                if (pinned) "取消置顶" else "置顶",
+                focusRequester = pinRequester,
+                modifier = Modifier.focusProperties {
+                    (slideshowSettingsRequester ?: playRequester ?: backFocusRequester)?.let { left = it }
+                }.verticalNav(onDown = onDown),
+                onClick = onTogglePin,
+            )
         }
     }
 }

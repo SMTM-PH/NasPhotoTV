@@ -10,6 +10,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import androidx.media3.common.MimeTypes
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.pixelSize
 
@@ -56,7 +57,7 @@ object VideoCapabilityProbe {
         fun forMime(mime: String?): CodecProfile? = when (mime) {
             MediaFormat.MIMETYPE_VIDEO_HEVC -> hevc
             MediaFormat.MIMETYPE_VIDEO_AVC -> avc
-            MediaFormat.MIMETYPE_VIDEO_AV1 -> av1
+            MimeTypes.VIDEO_AV1 -> av1
             MediaFormat.MIMETYPE_VIDEO_VP9 -> vp9
             else -> null
         }
@@ -114,9 +115,9 @@ object VideoCapabilityProbe {
             hevc = scan(MediaFormat.MIMETYPE_VIDEO_HEVC),
             avc = scan(MediaFormat.MIMETYPE_VIDEO_AVC),
             av1 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                scan(MediaFormat.MIMETYPE_VIDEO_AV1)
+                scan(MimeTypes.VIDEO_AV1)
             } else {
-                CodecProfile(MediaFormat.MIMETYPE_VIDEO_AV1, false, false, 0)
+                CodecProfile(MimeTypes.VIDEO_AV1, false, false, 0)
             },
             vp9 = scan(MediaFormat.MIMETYPE_VIDEO_VP9),
         )
@@ -134,7 +135,7 @@ object VideoCapabilityProbe {
                 MediaCodecInfo.CodecProfileLevel.VP9Profile2,
                 MediaCodecInfo.CodecProfileLevel.VP9Profile3,
                 -> true
-                // API 24 上部分常量不存在时，用数值兜底（HEVC Main10 = 2）
+                // 旧系统缺少部分常量时，用数值兜底（HEVC Main10 = 2）
                 else -> (level.profile == 2 && mime == MediaFormat.MIMETYPE_VIDEO_HEVC)
             }
         }

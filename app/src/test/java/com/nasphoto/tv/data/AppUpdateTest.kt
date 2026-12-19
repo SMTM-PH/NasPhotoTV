@@ -71,6 +71,23 @@ class AppUpdateTest {
     }
 
     @Test
+    fun legacyPackagesAreExcludedFromNormalSelectionAndFallback() {
+        val legacyOnly = UpdateInfo(
+            version = "v1.2.17", notes = "", htmlUrl = "",
+            assets = listOf(
+                UpdateAsset("NasPhotoTV-Android4-release.apk", "https://host/4.apk", 1),
+                UpdateAsset("NasPhotoTV-Legacy.apk", "https://host/old.apk", 1),
+            ),
+        )
+        val normal = UpdateAsset("NasPhotoTV-1.2.17-release.apk", "https://host/new.apk", 1)
+        val mixed = legacyOnly.copy(assets = legacyOnly.assets + normal)
+        for (release in listOf(true, false)) {
+            assertEquals(null, pickAsset(legacyOnly, release))
+            assertEquals(normal, pickAsset(mixed, release))
+        }
+    }
+
+    @Test
     fun fallsBackToAnyApkWhenOnlyOneAssetExists() {
         val info = UpdateInfo(
             version = "v1.2.7", notes = "", htmlUrl = "",

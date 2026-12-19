@@ -5,7 +5,10 @@
 
 package com.nasphoto.tv.data.fn
 
+import android.os.Build
 import android.util.Base64
+import java.io.DataInputStream
+import java.io.FileInputStream
 import java.security.KeyFactory
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -22,7 +25,15 @@ import javax.crypto.spec.SecretKeySpec
  */
 internal object FnOsCrypto {
 
-    private val random = SecureRandom()
+    // 4.0–4.3 的部分系统没有正确初始化 PRNG。首次使用前从内核读取完整种子，失败则停止登录。
+    // https://android-developers.googleblog.com/2013/08/some-securerandom-thoughts.html
+    private val random by lazy {
+        if (Build.VERSION.SDK_INT in 14..18) {
+            val seed = ByteArray(64)
+            DataInputStream(FileInputStream("/dev/urandom")).use { it.readFully(seed) }
+            SecureRandom(seed)
+        } else SecureRandom()
+    }
     private const val KEY_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
     fun md5(input: String): String = hash("MD5", input.toByteArray(Charsets.UTF_8))
@@ -38,6 +49,8 @@ internal object FnOsCrypto {
     }
 
     fun randomBytes(length: Int): ByteArray = ByteArray(length).also(random::nextBytes)
+
+    fun requestNonce(): String = (100_000 + random.nextInt(900_000)).toString()
 
     fun randomHex(byteCount: Int): String =
         randomBytes(byteCount).joinToString("") { "%02x".format(it.toInt() and 0xff) }
@@ -61,7 +74,7 @@ internal object FnOsCrypto {
         val keyBytes = Base64.decode(body, Base64.DEFAULT)
         val key = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(keyBytes))
         val cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding")
-        cipher.init(Cipher.ENCRYPT_MODE, key)
+        cipher.init(Cipher.ENCRYPT_MODE, key, random)
         return cipher.doFinal(data)
     }
 

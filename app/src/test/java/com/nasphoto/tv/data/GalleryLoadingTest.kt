@@ -10,7 +10,13 @@ import com.nasphoto.tv.data.model.MediaType
 import java.io.IOException
 import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -207,6 +213,196 @@ class GalleryLoadingTest {
             }
             assertSame(failure, expectFailure<Exception> { gallery.getRecent(Int.MAX_VALUE) })
             assertEquals(3, calls)
+        }
+    }
+
+    @Test
+    fun retrySelectedYearDoesNotWaitForBlockedBackgroundRequest() = runBlocking<Unit> {
+        withTimeout(5_000) {
+            val priority = MutableStateFlow<Int?>(null)
+            val retries = Channel<Unit>(Channel.CONFLATED)
+            val slowStarted = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val oldReady = CompletableDeferred<Unit>()
+            var slowRequests = 0
+            var oldRequests = 0
+            val gallery = gallery { path, params ->
+                if (path == TIMELINE) return@gallery timeline(listOf(2026, 2000).map { LocalDate.of(it, 1, 1) to 1L })
+                val year = params.getValue("start_time").take(4).toInt()
+                if (year == 2026) {
+                    slowRequests++
+                    slowStarted.complete(Unit)
+                    release.await()
+                } else if (++oldRequests == 1) throw IOException("interrupted")
+                page(listOf(item(year.toLong(), "$year-01-01")))
+            }
+            val job = async {
+                gallery.loadTimeline(priority, retries = retries) {
+                    if (2000 in it.failedYears) retries.trySend(Unit)
+                    if (2000 in it.completedYears) oldReady.complete(Unit)
+                }
+            }
+            slowStarted.await()
+            priority.value = 2000
+            oldReady.await()
+            release.complete(Unit)
+            assertEquals(setOf(2026, 2000), job.await().completedYears)
+            assertEquals(1, slowRequests)
+            assertEquals(2, oldRequests)
+        }
+    }
+
+    @Test
+    fun priorityCanChangeWhileTheNewestAndPreviouslySelectedYearsAreBlocked() = runBlocking<Unit> {
+        withTimeout(5_000) {
+            val priority = MutableStateFlow<Int?>(null)
+            val newestStarted = CompletableDeferred<Unit>()
+            val olderStarted = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val selectedShown = CompletableDeferred<TimelineProgress>()
+            val years = listOf(2026, 2015, 2000)
+            val gallery = gallery { path, params ->
+                if (path == TIMELINE) return@gallery timeline(years.map { LocalDate.of(it, 1, 1) to 1L })
+                val year = params.getValue("start_time").take(4).toInt()
+                when (year) {
+                    2026 -> { newestStarted.complete(Unit); release.await() }
+                    2015 -> { olderStarted.complete(Unit); release.await() }
+                }
+                page(listOf(item(year.toLong(), "$year-01-01")))
+            }
+            val snapshots = mutableListOf<TimelineProgress>()
+            val loading = async {
+                gallery.loadTimeline(priority) {
+                    snapshots += it
+                    if (2000 in it.completedYears) selectedShown.complete(it)
+                }
+            }
+            newestStarted.await()
+            assertEquals(years, snapshots.first().years)
+            assertTrue(snapshots.first().items.isEmpty())
+            priority.value = 2015
+            olderStarted.await()
+            priority.value = 2000
+            val early = selectedShown.await()
+            assertEquals(setOf(2000), early.completedYears)
+            assertEquals("2000", early.items.single().id)
+            release.complete(Unit)
+            val full = loading.await()
+            assertEquals(years.toSet(), full.completedYears)
+            assertTrue(full.failedYears.isEmpty())
+            assertEquals(years.map(Int::toString), full.items.map { it.id })
+        }
+    }
+
+    @Test
+    fun failedYearKeepsItsPagesAndRetrySkipsCompleteYearsAndIndex() = runBlocking<Unit> {
+        var online = false
+        val requests = mutableListOf<String>()
+        val gallery = gallery { path, params ->
+            if (path == TIMELINE) {
+                requests += "index"
+                timeline(listOf(LocalDate.of(2026, 1, 1) to 1L, LocalDate.of(2000, 1, 1) to 2L))
+            } else {
+                val year = params.getValue("start_time").take(4)
+                val offset = params.getValue("offset").toInt()
+                requests += "$year-$offset"
+                when {
+                    year == "2026" -> page(listOf(item(3, "2026-01-01")))
+                    offset == 0 -> page(listOf(item(1, "2000-01-01")))
+                    !online -> throw IOException("offline")
+                    else -> page(listOf(item(2, "2000-01-01")))
+                }
+            }
+        }
+        val priority = MutableStateFlow<Int?>(null)
+        val first = gallery.loadTimeline(priority) {}
+        assertEquals(setOf(2026), first.completedYears)
+        assertEquals(setOf(2000), first.failedYears)
+        assertEquals(listOf("3", "1"), first.items.map { it.id })
+        online = true
+        val retried = gallery.loadTimeline(priority, resume = true) {}
+        assertEquals(setOf(2026, 2000), retried.completedYears)
+        assertTrue(retried.failedYears.isEmpty())
+        assertEquals(listOf("3", "1", "2"), retried.items.map { it.id })
+        assertEquals(listOf("index", "2026-0", "2000-0", "2000-1", "2000-0", "2000-1"), requests)
+    }
+
+    @Test
+    fun yearCountAloneCannotDeclareCrossYearDuplicateIdsComplete() = runBlocking<Unit> {
+        var olderId = 1L
+        val gallery = gallery { path, params ->
+            if (path == TIMELINE) {
+                timeline(listOf(LocalDate.of(2026, 1, 1) to 1L, LocalDate.of(2000, 1, 1) to 1L))
+            } else if (params.getValue("start_time").startsWith("2026")) {
+                page(listOf(item(1, "2026-01-01")))
+            } else page(listOf(item(olderId, "2000-01-01")))
+        }
+        val priority = MutableStateFlow<Int?>(null)
+        val first = gallery.loadTimeline(priority) {}
+        assertEquals(setOf(2000), first.failedYears)
+        assertEquals(setOf(2026), first.completedYears)
+        assertEquals(2026, first.items.single().dateTaken.year)
+        olderId = 2L
+        val fixed = gallery.loadTimeline(priority, resume = true) {}
+        assertEquals(listOf("1", "2"), fixed.items.map { it.id })
+        assertTrue(fixed.failedYears.isEmpty())
+    }
+
+    @Test
+    fun cancellationDuringBackgroundWorkNeverPublishesStaleItemsAndRetryResumes() = runBlocking<Unit> {
+        withTimeout(5_000) {
+            val started = CompletableDeferred<Unit>()
+            val allow = CompletableDeferred<Unit>()
+            val gallery = gallery { path, params ->
+                if (path == TIMELINE) return@gallery timeline(listOf(
+                    LocalDate.of(2026, 1, 1) to 1L, LocalDate.of(2000, 1, 1) to 1L,
+                ))
+                val year = params.getValue("start_time").take(4)
+                if (year == "2000") {
+                    started.complete(Unit)
+                    allow.await()
+                }
+                page(listOf(item(year.toLong(), "$year-01-01")))
+            }
+            val old = mutableListOf<TimelineProgress>()
+            val priority = MutableStateFlow<Int?>(null)
+            val request = async { gallery.loadTimeline(priority) { old += it } }
+            started.await()
+            request.cancelAndJoin()
+            assertEquals(setOf(2026), old.last().completedYears)
+            allow.complete(Unit)
+            val retried = gallery.loadTimeline(priority, resume = true) {}
+            assertEquals(setOf(2026, 2000), retried.completedYears)
+            assertEquals(2, old.size)
+        }
+    }
+
+    @Test
+    fun supersededIndexArrivingLastCannotOverwriteARefresh() = runBlocking<Unit> {
+        withTimeout(5_000) {
+            val pending = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val gallery = gallery { path, _ ->
+                when {
+                    path != TIMELINE -> page(listOf(item(1, "2026-01-01")))
+                    pending.complete(Unit) -> {
+                        release.await()
+                        timeline(listOf(LocalDate.of(2000, 1, 1) to 1L))
+                    }
+                    else -> timeline(listOf(LocalDate.of(2026, 1, 1) to 1L))
+                }
+            }
+            val priority = MutableStateFlow<Int?>(null)
+            val stale = async {
+                gallery.loadTimeline(priority) { throw AssertionError("stale index") }
+            }
+            pending.await()
+            val refreshed = gallery.loadTimeline(priority) {}
+            release.complete(Unit)
+            stale.join()
+            assertTrue(stale.isCancelled)
+            assertEquals(setOf(2026), refreshed.completedYears)
+            assertEquals(refreshed, gallery.loadTimeline(priority, resume = true) {})
         }
     }
 

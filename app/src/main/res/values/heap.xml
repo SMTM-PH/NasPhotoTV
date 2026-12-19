@@ -1,0 +1,4 @@
+<resources>
+    <!-- Android 6 将软件位图放在应用堆内，部分设备默认仅给 48 MiB。 -->
+    <bool name="legacy_photo_heap">true</bool>
+</resources>

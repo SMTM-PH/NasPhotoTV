@@ -40,7 +40,7 @@ struct GalleryFilter: Equatable {
         dateFormatter.dateFormat = "yyyy-MM-dd"
 
         return items.filter { item in
-            guard kind.includes(item.type) else { return false }
+            guard !Task.isCancelled, kind.includes(item.type) else { return false }
             if let year, item.dateTaken.map({ calendar.component(.year, from: $0) }) != year { return false }
             return term.isEmpty
                 || item.title.localizedStandardContains(term)

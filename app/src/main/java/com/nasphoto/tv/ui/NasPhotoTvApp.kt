@@ -73,6 +73,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -178,11 +180,26 @@ fun NasPhotoTvApp() {
         var libraryStats by remember(identityKey) { mutableStateOf<FnOsStats?>(null) }
         var libraryOpened by remember(identityKey) { mutableStateOf(false) }
         var hasAuthenticated by remember(identityKey) { mutableStateOf(false) }
+        val deniedAlbumIds = remember(repository, refreshToken) { mutableSetOf<String>() }
 
         fun publishLibrary(update: (LibraryState) -> LibraryState) {
             if (SettingsStore.nas.mediaIdentityKey() != identityKey) return
             val current = (loadState as? LibraryLoad.Ready)?.library ?: connectingLibrary(nas)
-            loadState = LibraryLoad.Ready(update(current))
+            loadState = LibraryLoad.Ready(update(current).excludingAlbums(deniedAlbumIds))
+        }
+
+        suspend fun loadReadableAlbum(
+            id: String,
+            resume: Boolean = false,
+            onProgress: ((List<MediaItem>) -> Unit)? = null,
+        ): List<MediaItem>? {
+            val repo = repository ?: return null
+            return libraryRequest(onAlbumDenied = {
+                publishLibrary { current ->
+                    deniedAlbumIds.add(id)
+                    current
+                }
+            }) { repo.refreshAlbumMedia(id, resume, onProgress) }
         }
 
         fun showConnectionError(message: String) {
@@ -211,6 +228,9 @@ fun NasPhotoTvApp() {
         }
 
         val canLoadLibrary = libraryOpened || route == AppRoute.Library
+        val priorityYear = remember(identityKey) { MutableStateFlow<Int?>(null) }
+        val timelineRetries = remember(repository, refreshToken) { Channel<Unit>(Channel.CONFLATED) }
+        val albumRetries = remember(repository, refreshToken) { MutableStateFlow(0) }
         LaunchedEffect(identityKey, repository, refreshToken, canLoadLibrary) {
             if (!canLoadLibrary) return@LaunchedEffect
             libraryOpened = true
@@ -220,11 +240,18 @@ fun NasPhotoTvApp() {
                 loadState = LibraryLoad.NeedsSetup
                 return@LaunchedEffect
             }
+            // 主动刷新重新核验共享权限，局部重试则保留同轮的分页断点。
+            repository.invalidateAlbumMedia()
             publishLibrary {
                 it.copy(
                     isConnecting = true,
                     timelineLoading = true,
                     timelineError = null,
+                    timelineYears = emptyList(),
+                    timelineLoadedYears = emptySet(),
+                    timelineFailedYears = emptySet(),
+                    albums = emptyList(),
+                    mediaByAlbum = emptyMap(),
                     albumsLoaded = false,
                     albumsError = null,
                     peopleLoaded = false,
@@ -258,18 +285,31 @@ fun NasPhotoTvApp() {
                         ) }
                     }
                     launch {
-                        if ((loadState as? LibraryLoad.Ready)?.library?.recent.isNullOrEmpty()) {
-                            val preview = libraryRequest { repository.getRecentPreview(48) }
-                            currentCoroutineContext().ensureActive()
-                            if (preview != null) publishLibrary { it.copy(recent = preview) }
-                        }
-                        val recent = libraryRequest { repository.getRecent(FULL_LIBRARY_LIMIT) }
+                        val previous = (loadState as? LibraryLoad.Ready)?.library?.recent.orEmpty()
+                        val preview = if (previous.isEmpty()) {
+                            libraryRequest { repository.getRecentPreview(48) }.orEmpty()
+                        } else emptyList()
                         currentCoroutineContext().ensureActive()
-                        publishLibrary { it.copy(
-                            recent = recent ?: it.recent,
-                            timelineLoading = false,
-                            timelineError = if (recent == null) "暂时无法读取完整图库" else null,
-                        ) }
+                        if (preview.isNotEmpty()) publishLibrary { it.copy(recent = preview) }
+                        var resume = false
+                        while (true) {
+                            if (resume) publishLibrary {
+                                it.copy(timelineLoading = true, timelineError = null, timelineFailedYears = emptySet())
+                            }
+                            val result = libraryRequest {
+                                repository.loadTimeline(priorityYear, resume, timelineRetries) { progress ->
+                                    publishLibrary { it.withTimeline(progress, preview, finished = false) }
+                                }
+                            }
+                            currentCoroutineContext().ensureActive()
+                            publishLibrary {
+                                if (result == null) it.copy(timelineLoading = false, timelineError = "暂时无法读取完整图库")
+                                else it.withTimeline(result, preview, finished = true)
+                            }
+                            if (result != null && result.failedYears.isEmpty()) break
+                            timelineRetries.receive()
+                            resume = true
+                        }
                     }
                     launch {
                         val stats = libraryRequest { repository.stats() }
@@ -277,10 +317,12 @@ fun NasPhotoTvApp() {
                         if (SettingsStore.nas.mediaIdentityKey() == identityKey) libraryStats = stats
                     }
                     launch {
-                        val albums = libraryRequest { repository.getAlbums() }
-                        currentCoroutineContext().ensureActive()
-                        publishLibrary { it.copy(albums = albums ?: it.albums, albumsLoaded = true,
-                            albumsError = if (albums == null) "暂时无法读取相册" else null) }
+                        loadAlbumLists(albumRetries, repository::loadAlbums) { albums, finished, error ->
+                            publishLibrary {
+                                if (finished && error == null) SettingsStore.retainReadablePins(albums)
+                                it.copy(albums = albums, albumsLoaded = finished, albumsError = error)
+                            }
+                        }
                     }
                     launch {
                         val people = libraryRequest { repository.getPeople() }
@@ -340,10 +382,10 @@ fun NasPhotoTvApp() {
         var displayAlbumResult by remember(identityKey) { mutableStateOf<DisplayAlbumResult?>(null) }
         LaunchedEffect(canLoadDisplayAlbums, validDisplayAlbumIds, repository, refreshToken) {
             if (!canLoadDisplayAlbums) return@LaunchedEffect
-            val repo = repository ?: return@LaunchedEffect
+            if (repository == null) return@LaunchedEffect
             val fetched = coroutineScope {
                 validDisplayAlbumIds.map { id ->
-                    async { id to libraryRequest { repo.refreshAlbumMedia(id) } }
+                    async { id to loadReadableAlbum(id) }
                 }.awaitAll().toMap()
             }
             currentCoroutineContext().ensureActive()
@@ -587,6 +629,14 @@ fun NasPhotoTvApp() {
                                         familyReviewError = familyReviewError,
                                     ),
                                     onRetryLibrary = { refreshToken += 1 },
+                                    onPrioritizeYear = { priorityYear.value = it },
+                                    onRetryTimeline = {
+                                        if (state.library.isOnline) timelineRetries.trySend(Unit) else refreshToken += 1
+                                    },
+                                    onRetryAlbums = {
+                                        if (state.library.isOnline) albumRetries.value += 1 else refreshToken += 1
+                                    },
+                                    onLoadAlbumPages = ::loadReadableAlbum,
                                     onOpenDisplayAlbums = {
                                         openDisplayAlbumsFromLibrary = true
                                         route = AppRoute.Settings
@@ -753,9 +803,6 @@ fun NasPhotoTvApp() {
     }
 }
 
-/** 图库必须覆盖完整时间范围，不能按开发机的照片数量截断旧年份。 */
-private const val FULL_LIBRARY_LIMIT = Int.MAX_VALUE
-
 private fun connectingLibrary(nas: NasConnection) = LibraryState(
     connectionName = nas.name.ifBlank { "Home-NAS" },
     accountName = nas.activeAccount?.displayName.orEmpty(),
@@ -768,14 +815,6 @@ private fun connectingLibrary(nas: NasConnection) = LibraryState(
     smartAlbumsLoaded = false,
     isConnecting = true,
 )
-
-private suspend fun <T> libraryRequest(block: suspend () -> T): T? = try {
-    block()
-} catch (cancelled: CancellationException) {
-    throw cancelled
-} catch (_: Exception) {
-    null
-}
 
 /** 首屏两步验证提示：challenge 决定文案，busy/error 跟随验证请求更新 */
 private data class StartupTwoFactor(

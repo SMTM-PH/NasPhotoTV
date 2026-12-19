@@ -21,17 +21,14 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -45,16 +42,15 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.zIndex
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
+import com.nasphoto.tv.ui.common.rememberBackgroundState
 import com.nasphoto.tv.ui.theme.NasPhotoTvTheme
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
 import com.nasphoto.tv.ui.theme.TvType
 import java.time.LocalDate
 import java.time.LocalTime
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalComposeUiApi::class)
@@ -70,8 +66,8 @@ internal fun GalleryTimelineTab(
     onOpenPhoto: (List<MediaItem>, Int, String) -> Unit,
     onOpenVideo: (List<MediaItem>, Int, String) -> Unit,
 ) {
-    val timeline by produceState<GalleryTimeline?>(null, items, columns) {
-        value = withContext(Dispatchers.Default) { GalleryTimeline(items, columns.coerceAtLeast(1)) }
+    val timeline by rememberBackgroundState(items, columns) {
+        GalleryTimeline(items, columns.coerceAtLeast(1))
     }
     val gridState = rememberLazyGridState()
     val retryRequester = remember { FocusRequester() }
@@ -166,11 +162,6 @@ internal fun GalleryTimelineTab(
                             is TimelineEntry.Media -> {
                                 val index = entry.index
                                 val item = data.items[index]
-                                val requester = remember { FocusRequester() }
-                                DisposableEffect(item.id, requester) {
-                                    attachedMedia[item.id] = requester
-                                    onDispose { if (attachedMedia[item.id] === requester) attachedMedia.remove(item.id) }
-                                }
                                 var tileFocused by remember { mutableStateOf(false) }
                                 LaunchedEffect(tileFocused, gridIndex) {
                                     if (tileFocused && gridState.layoutInfo.visibleItemsInfo.any { it.index == gridIndex }) {
@@ -191,7 +182,7 @@ internal fun GalleryTimelineTab(
                                     item = item,
                                     width = tileWidth,
                                     height = tileHeight,
-                                    focusRequester = requester,
+                                    focusRequester = rememberCardRequester(item.id, attachedMedia),
                                     modifier = focusModifier.focusProperties {
                                         if (index == row.start) left = FocusRequester.Cancel
                                         if (index == row.endExclusive - 1) right = FocusRequester.Cancel
@@ -254,15 +245,6 @@ private suspend fun focusTimelineMedia(
         grid.scrollToItem(data.rowOf(index).scrollAnchor)
     }
     focusWhenAttached { attachedMedia[id] }
-}
-
-/** 等待刚滚入视口的媒体格挂载，再按 ID 请求焦点。 */
-private suspend fun focusWhenAttached(requester: () -> FocusRequester?) {
-    repeat(4) {
-        withFrameMillis { }
-        val target = requester() ?: return@repeat
-        if (runCatching { target.requestFocus() }.isSuccess) return
-    }
 }
 
 private sealed interface TimelineEntry {

@@ -214,8 +214,25 @@ fun buildMemories(items: List<MediaItem>, today: LocalDate = LocalDate.now()): L
         }
 }
 
-/** 普通相册（文件夹/回忆/收藏等非智能相册） */
-fun folderAlbums(state: LibraryState): List<Album> = state.albums.filter { !it.isSmart }
+/** 置顶只重排当前有权访问的普通相册，不从旧 ID 生成卡片，也不影响放映或屏保授权。 */
+internal fun orderedAlbums(albums: List<Album>, pinnedIds: List<String>): List<Album> {
+    val remaining = linkedMapOf<String, Album>()
+    albums.forEach { album ->
+        if (!album.isSmart && album.type == AlbumType.FOLDER && !album.id.startsWith("folder:")) {
+            remaining.putIfAbsent(album.id, album)
+        }
+    }
+    return pinnedIds.mapNotNull(remaining::remove) + remaining.values
+}
+
+/** 渐进加载、置顶或撤权后按 ID 恢复焦点，卡片失效时选择原位置附近的一项。 */
+internal inline fun <T> List<T>.restoreCardIndex(id: String?, fallback: Int, key: (T) -> String): Int {
+    if (id != null) {
+        val index = indexOfFirst { key(it) == id }
+        if (index >= 0) return index
+    }
+    return fallback.coerceIn(0, lastIndex.coerceAtLeast(0))
+}
 
 /**
  * 把仓库读到的扁平目录节点映射成 UI 卡片。

@@ -8,9 +8,30 @@ package com.nasphoto.tv.data
 import com.nasphoto.tv.data.model.MediaItem
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+
+internal data class TimelineProgress(
+    val years: List<Int>,
+    val completedYears: Set<Int>,
+    val failedYears: Set<Int>,
+    val items: List<MediaItem>,
+)
+
+private typealias YearDates = List<Map.Entry<LocalDate, Long>>
 
 /**
  * fnOS 图库：timeline 提供完整日期及 itemCount，getList 提供日期范围内的媒体。
@@ -28,7 +49,8 @@ internal class FnOsGallery(
         return if (limit == Int.MAX_VALUE) loadLibrary() else recentRange(limit, singlePage = false)
     }
 
-    suspend fun getRecentPreview(limit: Int): List<MediaItem> = recentRange(limit, singlePage = true)
+    suspend fun getRecentPreview(limit: Int): List<MediaItem> =
+        withContext(Dispatchers.Default) { recentRange(limit, singlePage = true) }
 
     private suspend fun recentRange(limit: Int, singlePage: Boolean): List<MediaItem> =
         loadRange(
@@ -36,9 +58,9 @@ internal class FnOsGallery(
             end = LocalDate.of(2099, 12, 31),
             requestedLimit = limit,
             singlePage = singlePage,
-        )
+        ).take(limit)
 
-    private suspend fun loadLibrary(): List<MediaItem> {
+    private suspend fun yearIndex(): Map<Int, YearDates> {
         val timeline = getJson(TIMELINE, emptyList())
         val list = timeline.optJSONArray("list")
             ?: throw IllegalStateException("飞牛图库时间线格式异常（缺少日期列表）")
@@ -55,34 +77,163 @@ internal class FnOsGallery(
             if (count > 0) days[date] = maxOf(days[date] ?: 0L, count)
         }
 
+        return days.entries.groupBy { it.key.year }
+    }
+
+    private suspend fun loadLibrary(): List<MediaItem> {
+        val index = yearIndex()
         val library = LinkedHashMap<String, MediaItem>()
-        for ((year, dates) in days.entries.groupBy { it.key.year }) {
+        for ((year, dates) in index) {
             coroutineContext.ensureActive()
-            val expected = dates.sumOf { it.value }
-            val media = try {
-                loadRange(LocalDate.of(year, 1, 1), LocalDate.of(year, 12, 31), expectedCount = expected)
-            } catch (_: IncompleteRange) {
-                // 单日范围是 fnOS Web 图库实际使用的请求协议。跨日查询不完整时逐日补齐，
-                // 每天独立翻页，不能因为某一年/某一页只有重复项就省略更早的年份。
-                val byDay = LinkedHashMap<String, MediaItem>()
-                for ((date, count) in dates) {
-                    try {
-                        for (item in loadRange(date, date, expectedCount = count)) {
-                            byDay.putIfAbsent(item.id, item)
-                        }
-                    } catch (incomplete: IncompleteRange) {
-                        throw IllegalStateException("图库未读取完整（$date），请刷新后重试", incomplete)
+            val items = LinkedHashMap<String, MediaItem>()
+            loadYear(year, dates, items)
+            for (item in items.values) library.putIfAbsent(item.id, item)
+        }
+        val expected = index.values.sumOf { dates -> dates.sumOf { it.value } }
+        check(library.size.toLong() == expected) {
+            "图库未读取完整（时间线 $expected 项，已读取 ${library.size} 项），请刷新后重试"
+        }
+        return library.values.sortedWith(NEWEST_FIRST)
+    }
+
+    private suspend fun loadYear(year: Int, dates: YearDates, items: LinkedHashMap<String, MediaItem>) {
+        val expected = dates.sumOf { it.value }
+        try {
+            loadRange(
+                LocalDate.of(year, 1, 1), LocalDate.of(year, 12, 31),
+                expectedCount = expected, collected = items,
+            )
+        } catch (_: IncompleteRange) {
+            // 跨日查询翻页异常时，丢弃不可信的年范围，逐日核对时间线。
+            items.clear()
+            for ((date, count) in dates) {
+                try {
+                    for (item in loadRange(date, date, expectedCount = count)) {
+                        items.putIfAbsent(item.id, item)
                     }
+                } catch (incomplete: IncompleteRange) {
+                    throw IllegalStateException("图库未读取完整（$date），请刷新后重试", incomplete)
                 }
-                byDay.values.toList()
             }
-            for (item in media) library.putIfAbsent(item.id, item)
         }
-        val expected = days.values.sum()
-        if (library.size.toLong() < expected) {
-            throw IllegalStateException("图库未读取完整（时间线 $expected 项，已读取 ${library.size} 项），请刷新后重试")
+        check(items.size.toLong() == expected) { "图库未读取完整（$year 年），请重试" }
+    }
+
+    private data class Timeline(
+        val index: Map<Int, YearDates>,
+        val byYear: Map<Int, List<MediaItem>> = emptyMap(),
+        val progress: TimelineProgress = TimelineProgress(index.keys.toList(), emptySet(), emptySet(), emptyList()),
+    ) {
+        // 整个快照在后台生成，再由父协程一次替换。取消后立即重试也不会读到一半的更新。
+        suspend fun merge(result: YearResult): Timeline = withContext(Dispatchers.Default) {
+            val year = result.year
+            val ids = HashSet<String>()
+            for (loaded in progress.completedYears) byYear.getValue(loaded).mapTo(ids) { it.id }
+            // 每年皆达标但跨年有重复 ID 时，总数仍不完整。保留已确认的年份，让冲突年份重试。
+            val verified = result.complete && result.items.none { it.id in ids }
+            val completed = if (verified) progress.completedYears + year else progress.completedYears
+            val failed = if (verified) progress.failedYears else progress.failedYears + year
+            val next = if (verified || result.items.size > byYear[year].orEmpty().size) {
+                byYear + (year to result.items)
+            } else byYear
+            if (verified) result.items.mapTo(ids) { it.id }
+            val items = buildList {
+                for (y in index.keys) {
+                    ensureActive()
+                    val batch = next[y].orEmpty()
+                    if (y in completed) addAll(batch) else batch.filterTo(this) { ids.add(it.id) }
+                }
+            }
+            copy(byYear = next, progress = TimelineProgress(progress.years, completed, failed, items))
         }
-        return library.values.sortedByDescending { it.dateTaken }
+    }
+
+    private data class YearResult(val year: Int, val items: List<MediaItem>, val complete: Boolean)
+
+    private val generation = AtomicLong()
+    @Volatile private var timeline: Timeline? = null
+
+    /**
+     * 一条后台队列按年倒序补齐，另留一个并发位给遥控器刚选择的年份。
+     * 进度只在父协程合并与提交，切年不会让旧请求改写筛选；重试复用本轮已完成的年份。
+     */
+    suspend fun loadTimeline(
+        priorityYear: StateFlow<Int?>,
+        resume: Boolean = false,
+        retries: ReceiveChannel<Unit>? = null,
+        onProgress: (TimelineProgress) -> Unit,
+    ): TimelineProgress = coroutineScope {
+        val request = generation.incrementAndGet()
+        fun checkCurrent() {
+            ensureActive()
+            if (request != generation.get()) throw CancellationException("图库已刷新")
+        }
+        if (!resume) timeline = null
+        var state = timeline?.let { it.copy(progress = it.progress.copy(failedYears = emptySet())) }
+            ?: Timeline(withContext(Dispatchers.Default) { yearIndex() })
+        checkCurrent()
+        timeline = state
+        val index = state.index
+        val pending = (index.keys - state.progress.completedYears).toMutableSet()
+        val running = linkedMapOf<Int, Deferred<YearResult>>()
+        val changed = Channel<Unit>(Channel.CONFLATED)
+        val watch = launch { priorityYear.collect { changed.trySend(Unit) } }
+
+        fun start(year: Int) {
+            running[year] = async(Dispatchers.Default) {
+                val items = LinkedHashMap<String, MediaItem>()
+                val complete = try {
+                    loadYear(year, index.getValue(year), items)
+                    true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    false
+                }
+                YearResult(year, items.values.sortedWith(NEWEST_FIRST), complete)
+            }
+        }
+
+        try {
+            onProgress(state.progress)
+            while (pending.isNotEmpty()) {
+                checkCurrent()
+                val priority = priorityYear.value?.takeIf { it in pending }
+                if (priority != null && priority !in running) {
+                    // 连续切年时让出上一个临时优先位，原年份稍后继续补齐。
+                    if (running.size == 2) running.remove(running.keys.last())?.cancel()
+                    start(priority)
+                }
+                if (running.isEmpty() || running.size == 1 && priority in running) {
+                    pending.firstOrNull { it !in running }?.let(::start)
+                }
+                val result = select<YearResult?> {
+                    changed.onReceive { null }
+                    // 只把失败年份放回队列。取消整轮加载会等待阻塞的其他 HTTP 请求退出。
+                    if (retries != null) retries.onReceive {
+                        checkCurrent()
+                        pending.addAll(state.progress.failedYears)
+                        state = state.copy(progress = state.progress.copy(failedYears = emptySet()))
+                        timeline = state
+                        onProgress(state.progress)
+                        null
+                    }
+                    for (task in running.values) task.onAwait { it }
+                } ?: continue
+                checkCurrent()
+                val year = result.year
+                running.remove(year)
+                pending.remove(year)
+                val next = state.merge(result)
+                checkCurrent()
+                state = next
+                timeline = state
+                onProgress(state.progress)
+            }
+            state.progress
+        } finally {
+            watch.cancel()
+        }
     }
 
     private suspend fun loadRange(
@@ -91,8 +242,8 @@ internal class FnOsGallery(
         expectedCount: Long? = null,
         requestedLimit: Int = Int.MAX_VALUE,
         singlePage: Boolean = false,
-    ): List<MediaItem> {
-        val collected = LinkedHashMap<String, MediaItem>()
+        collected: LinkedHashMap<String, MediaItem> = LinkedHashMap(),
+    ): Collection<MediaItem> {
         var offset = 0L
         while (collected.size < requestedLimit) {
             coroutineContext.ensureActive()
@@ -122,6 +273,7 @@ internal class FnOsGallery(
                 }
                 collected.putIfAbsent(item.id, item)
             }
+            if (expectedCount != null && collected.size.toLong() > expectedCount) throw IncompleteRange()
             if (singlePage) break
             // 原始条目占用服务端位置，解析失败或边界重复都不能让 offset 回退。
             offset += page.length()
@@ -133,12 +285,13 @@ internal class FnOsGallery(
             // 服务端可能把 limit=500 限成更小的页，而且不提供 hasNext/total。
             // 非空且有新增就继续，直到读满时间线数量/调用方数量，或收到空页。
         }
-        return collected.values.take(requestedLimit)
+        return collected.values
     }
 
     private class IncompleteRange : Exception()
 
     private companion object {
+        val NEWEST_FIRST = compareByDescending<MediaItem> { it.dateTaken }.thenByDescending { it.captureTime }
         const val TIMELINE = "/p/api/v1/gallery/timeline"
         const val LIST = "/p/api/v1/gallery/getList"
         const val PAGE_SIZE = 500

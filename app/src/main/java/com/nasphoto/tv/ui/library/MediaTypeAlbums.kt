@@ -23,6 +23,8 @@ private enum class MediaAlbumType(val title: String, val matches: (MediaItem) ->
 
 internal data class MediaTypeAlbum(val album: Album, val items: List<MediaItem>)
 
+internal class MediaTypeSnapshot(val source: List<MediaItem>, val groups: List<MediaTypeAlbum>)
+
 /** 输入使用图库已去重的媒体快照。同一张照片可出现在照片及细分类中。 */
 internal fun mediaTypeAlbums(items: List<MediaItem>): List<MediaTypeAlbum> =
     MediaAlbumType.entries.map { type ->

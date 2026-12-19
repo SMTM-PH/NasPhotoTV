@@ -10,7 +10,6 @@ import com.nasphoto.tv.data.fn.FnOsProbeResult
 import com.nasphoto.tv.data.fn.FnOsStats
 import com.nasphoto.tv.data.fn.toFnOsAccess
 import com.nasphoto.tv.data.model.Album
-import com.nasphoto.tv.data.model.AlbumType
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
 import com.nasphoto.tv.data.model.NasConnection
@@ -19,6 +18,8 @@ import com.nasphoto.tv.data.model.Person
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONObject
 import java.io.File
 import java.time.LocalDate
@@ -44,7 +45,7 @@ class FnOsMediaRepository(
     private val baseUrl = access.baseUrl
 
     private var recentCache: List<MediaItem> = emptyList()
-    private val albumCache = mutableMapOf<String, List<MediaItem>>()
+    private val albums = FnOsAlbums(api::getJson, ::parseMedia, ::absolute)
     private val smartAlbums = FnOsSmartAlbums(api::getJson, api::postJson, ::parseMedia, ::absolute)
     private val gallery = FnOsGallery(api::getJson, ::parseMedia)
     private val mapPlaces = FnOsMapPlaces(api::getJson, ::parseMedia, baseUrl)
@@ -82,91 +83,44 @@ class FnOsMediaRepository(
     internal suspend fun getRecentPreview(limit: Int): List<MediaItem> =
         gallery.getRecentPreview(limit)
 
+    internal suspend fun loadTimeline(
+        priorityYear: StateFlow<Int?>,
+        resume: Boolean = false,
+        retries: ReceiveChannel<Unit>,
+        onProgress: (TimelineProgress) -> Unit,
+    ): TimelineProgress = gallery.loadTimeline(priorityYear, resume, retries) {
+        recentCache = it.items
+        onProgress(it)
+    }
+
     internal suspend fun getPlaceAlbums(revision: Int): List<Album> = mapPlaces.getAlbums(revision)
 
     internal suspend fun getPlaceMedia(id: String, revision: Int): List<MediaItem> = mapPlaces.getMedia(id, revision)
 
-    override suspend fun getAlbums(): List<Album> {
-        val own = api.getJson(
-            path = ALBUM_LIST,
-            params = listOf(
-                "sort_direction" to "desc",
-                "sort_by" to "date_time",
-                "offset" to "0",
-                "limit" to "300",
-            ),
-        )
-        // 共享相册是独立路由；失败不影响自己的相册
-        val shared = runCatching {
-            api.getJson(
-                path = SHARED_ALBUMS,
-                params = listOf(
-                    "offset" to "0",
-                    "limit" to "300",
-                    "sort_by" to "share_mod_time",
-                    "sort_direction" to "desc",
-                ),
-            )
-        }.getOrNull()
+    override suspend fun getAlbums(): List<Album> =
+        (loadAlbums(AlbumSource.OWN) + loadAlbums(AlbumSource.SHARED)).distinctBy { it.id }
 
-        return (parseAlbums(own) + parseAlbums(shared)).distinctBy { it.id }
-    }
+    internal suspend fun loadAlbums(
+        source: AlbumSource,
+        resume: Boolean = false,
+        onProgress: ((List<Album>) -> Unit)? = null,
+    ): List<Album> = albums.loadAlbums(source, resume, onProgress)
 
     override suspend fun getSmartAlbums(): List<Album> = smartAlbums.getAlbums()
 
     override suspend fun getSmartAlbumMedia(albumId: String): List<MediaItem> = smartAlbums.getMedia(albumId)
 
-    /**
-     * 某个相册下的全部媒体（按拍摄时间倒序）。
-     *
-     * ⚠️ 真实相册可能远超单页上限：`album/photos` 单次最多返回一页，
-     * 早先只取 `offset=0&limit=500`，导致 2000+ 张的大相册永远只显示前 500 项
-     * （用户反馈「相册中只能显示前 500 张左右」）。这里按 offset 逐页拉全：
-     *  - 优先用服务端返回的 `total` 判断终点；
-     *  - `total` 缺失时以「空页」为终点（满页就继续，避免服务端单页上限 < PAGE_SIZE 时误停）；
-     *  - 按 id 去重，防止分页边界重复导致死循环；
-     *  - 保留 [MAX_ALBUM_ITEMS] 兜底，防止接口异常时无限拉取。
-     */
-    override suspend fun getMedia(albumId: String): List<MediaItem> {
-        albumCache[albumId]?.let { return it }
-        return refreshAlbumMedia(albumId)
-    }
+    override suspend fun getMedia(albumId: String): List<MediaItem> =
+        albums.loadMedia(albumId, fresh = false)
 
-    /** 授权展示和详情重试必须重新向 NAS 确认这个相册仍可读取。 */
-    internal suspend fun refreshAlbumMedia(albumId: String): List<MediaItem> {
-        albumCache.remove(albumId)
-        val collected = LinkedHashMap<String, MediaItem>()
-        var offset = 0
-        var total = -1
-        while (true) {
-            val data = api.getJson(
-                path = ALBUM_PHOTOS,
-                params = listOf(
-                    "album_id" to albumId,
-                    "sort_by" to "date_time",
-                    "sort_direction" to "desc",
-                    "offset" to offset.toString(),
-                    "limit" to ALBUM_PAGE_SIZE.toString(),
-                ),
-            )
-            // 只信任「> 0」的 total：部分版本对 album/photos 不返回 total 或默认 0，
-            // 若把 0 当成终点会在第一页就误停。
-            if (total <= 0 && data.has("total")) {
-                data.optInt("total", -1).takeIf { it > 0 }?.let { total = it }
-            }
-            val page = parseMediaList(data).map { it.copy(albumId = albumId) }
-            val before = collected.size
-            for (item in page) collected.putIfAbsent(item.id, item)
-            offset += page.size
-            when {
-                page.isEmpty() -> break                    // 已到末尾
-                total > 0 && collected.size >= total -> break // 已取满服务端报告的总数
-                collected.size == before -> break           // 整页都是重复项：边界异常，继续也无新增
-                offset >= MAX_ALBUM_ITEMS -> break          // 兜底上限
-            }
-        }
-        return collected.values.toList().also { albumCache[albumId] = it }
-    }
+    /** 屏保和新打开的相册重新核验。原图返回可复用同一轮的完整结果，失败页则从断点重试。 */
+    internal suspend fun refreshAlbumMedia(
+        albumId: String,
+        resume: Boolean = false,
+        onProgress: ((List<MediaItem>) -> Unit)? = null,
+    ): List<MediaItem> = albums.loadMedia(albumId, fresh = !resume, resume = resume, onProgress = onProgress)
+
+    internal fun invalidateAlbumMedia() = albums.invalidateMedia()
 
     override suspend fun search(query: String): List<MediaItem> {
         val q = query.trim().lowercase()
@@ -362,7 +316,7 @@ class FnOsMediaRepository(
 
     override suspend fun getMediaItem(id: String): MediaItem? =
         recentCache.firstOrNull { it.id == id }
-            ?: albumCache.values.firstNotNullOfOrNull { list -> list.firstOrNull { it.id == id } }
+            ?: albums.findMedia(id)
 
     override fun close() = api.close()
 
@@ -417,30 +371,6 @@ class FnOsMediaRepository(
         )
     }
 
-    private fun parseAlbums(data: JSONObject?): List<Album> {
-        val list = data?.optJSONArray("list") ?: return emptyList()
-        return buildList {
-            for (i in 0 until list.length()) {
-                val json = list.optJSONObject(i) ?: continue
-                val id = json.optLong("albumId", 0L)
-                if (id <= 0L) continue
-                val owner = json.optString("ownerName")
-                add(
-                    Album(
-                        id = id.toString(),
-                        name = json.optString("albumName").ifBlank { "未命名相册" },
-                        coverUrl = absolute(
-                            json.optString("posterImgUrl").ifBlank { json.optString("posterUrl") },
-                        ),
-                        itemCount = json.optInt("photoCount", 0) + json.optInt("videoCount", 0),
-                        type = AlbumType.FOLDER,
-                        subtitle = if (owner.isNotBlank()) "来自 $owner" else "",
-                    ),
-                )
-            }
-        }
-    }
-
     private fun parseDate(raw: String): LocalDate {
         if (raw.isBlank()) return LocalDate.now()
         val head = raw.trim().take(10).replace(':', '-')
@@ -457,18 +387,9 @@ class FnOsMediaRepository(
     private fun absolute(relative: String): String = absoluteUrl(relative, baseUrl)
 
     private companion object {
-        /** 相册分页的单页大小：实测服务端单页最多 500，沿用该值即可少走往返。 */
-        const val ALBUM_PAGE_SIZE = 500
-
-        /** 单个相册的分页兜底上限，防止服务端异常（如 total 缺失且永不返回空页）时无限拉取。 */
-        const val MAX_ALBUM_ITEMS = 20_000
-
         const val PERSON_PAGE_SIZE = 200
 
         const val GALLERY_LIST = "/p/api/v1/gallery/getList"
-        const val ALBUM_LIST = "/p/api/v1/album/list"
-        const val ALBUM_PHOTOS = "/p/api/v1/album/photos"
-        const val SHARED_ALBUMS = "/p/api/v1/album_grant/list_to_me"
         const val PERSON_LIST = "/p/api/v1/ai-person/list"
         const val PERSON_TIMELINE = "/p/api/v1/ai-person/photoLibrary/timeLine"
         const val PERSON_PHOTOS = "/p/api/v1/ai-person/photoLibrary/list"

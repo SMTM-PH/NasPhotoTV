@@ -21,3 +21,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "NasPhotoTV"
 include(":app")
+
+include(":legacy")

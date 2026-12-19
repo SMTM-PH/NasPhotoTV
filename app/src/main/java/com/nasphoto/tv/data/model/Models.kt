@@ -67,11 +67,6 @@ internal fun locationAreaTitle(latitudeTenths: Int, longitudeTenths: Int): Strin
     return label(latitudeTenths, "北纬", "南纬") + " · " + label(longitudeTenths, "东经", "西经")
 }
 
-/** 常见 RAW 原始格式（相机直出） */
-val RAW_EXTENSIONS: Set<String> = setOf(
-    "CR2", "CR3", "NEF", "ARW", "DNG", "RAF", "ORF", "RW2", "PEF", "SRW", "3FR", "ERF", "KDC", "MOS", "MRW", "X3F",
-)
-
 /**
  * RAW 原始文件：Android 端侧没有这些格式的解码器，
  * 必须由 NAS 生成的高清 JPG 预览（`m` 尺寸）来显示。

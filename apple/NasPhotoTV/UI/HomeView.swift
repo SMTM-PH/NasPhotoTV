@@ -6,9 +6,13 @@ private enum LoadState: Equatable {
     case failed(String)
 }
 
-private func retryButton(focus: FocusState<String?>.Binding, key: String, action: @escaping () -> Void) -> some View {
+private func albumAccessDenied(_ error: Error) -> Bool {
+    AlbumSource.accessDenied(status: (error as? FnOsHttpError)?.status, message: (error as? FnOsError)?.message)
+}
+
+private func retryButton(_ label: String = "重试", focus: FocusState<String?>.Binding, key: String, action: @escaping () -> Void) -> some View {
     Button(action: action) {
-        Text("重试")
+        Text(label)
             .font(.system(size: Tv.Font.body, weight: .semibold))
             .padding(.horizontal, Tv.Dimen.spaceM)
             .padding(.vertical, Tv.Dimen.spaceS)
@@ -80,8 +84,12 @@ struct HomeView: View {
 
     @State private var tab: Tab = .smart
     @State private var items: [MediaItem] = []
-    @State private var yearGroups: [YearGroup] = []
-    @State private var albums: [Album] = []
+    @State private var timeline: GalleryTimeline?
+    @State private var priorityYear: Int?
+    @State private var personal = AlbumList()
+    @State private var shared = AlbumList()
+    @State private var deniedAlbumIDs: Set<String> = []
+    @State private var albumFocus: String?
     @State private var folders: [NasFolder] = []
     @State private var people: [Person] = []
     @State private var smartAlbums: [Album] = []
@@ -94,19 +102,17 @@ struct HomeView: View {
     @State private var displayLoadState: LoadState = .loading
     @State private var displayLoadRequest: DisplaySource?
     @State private var displayRevision = 0
-    @State private var hasLoadedLibrary = false
     @State private var libraryRevision = 0
     @State private var libraryReload = 0
-    @State private var albumReload = 0
     @State private var tabReload = 0
     @State private var libraryState: LoadState = .loading
-    @State private var albumState: LoadState = .loading
     @State private var tabStates: [Tab: LoadState] = [:]
     @State private var viewer: ViewerSession?
     @State private var openCollection: Collection?
     @State private var screensaverActive = false
     @State private var viewerReturnFocus: String?
     @State private var viewerReturnIndex = 0
+    @State private var galleryReturnFocus: String?
     @State private var collectionReturnFocus: String?
     @State private var screensaverReturnFocus: String?
     @FocusState private var focusedId: String?
@@ -114,6 +120,8 @@ struct HomeView: View {
 
     var body: some View {
         let source = displaySource
+        let background = timeline?.background(excluding: priorityYear)
+        let preferred = timeline?.priority(priorityYear)
         let tabRequest = TabRequest(tab: tab, revision: tabReload)
         ZStack(alignment: .topLeading) {
             Tv.Color.bg.ignoresSafeArea()
@@ -139,9 +147,9 @@ struct HomeView: View {
             touch()
         }) { collection in
             NavigationStack {
-                CollectionDetailView(repository: repository, collection: collection)
+                collectionDetail(collection)
                     .navigationDestination(for: Collection.self) { child in
-                        CollectionDetailView(repository: repository, collection: child)
+                        collectionDetail(child)
                     }
             }
         }
@@ -164,10 +172,16 @@ struct HomeView: View {
             displayAlbumIDs = settings.displayAlbumIDs(for: repository.access)
         }
         .task(id: source) { await loadDisplayPhotos(source) }
-        .onChange(of: focusedId) { touch() }
+        .onChange(of: focusedId) { _, key in
+            if let key, key.hasPrefix("collection-album-") { albumFocus = key }
+            touch()
+        }
         .onChange(of: tab) { touch() }
         .task(id: libraryReload) { await loadLibrary() }
-        .task(id: albumReload) { await loadAlbums() }
+        .task(id: background) { if let background { await loadYear(background) } }
+        .task(id: preferred) { if let preferred { await loadYear(preferred) } }
+        .task(id: personal.revision) { await loadAlbums(.personal, state: $personal) }
+        .task(id: shared.revision) { await loadAlbums(.shared, state: $shared) }
         .task(id: tabRequest) { await loadTab(tabRequest.tab) }
     }
 
@@ -188,7 +202,12 @@ struct HomeView: View {
     private var statusText: String {
         switch libraryState {
         case .loading: return "\(repository.access.host) · 正在加载图库…"
-        case .ready: return "\(repository.access.host) · \(items.count) 项"
+        case .ready:
+            if let timeline, !timeline.isComplete {
+                let label = timeline.failures.isEmpty ? "已加载" : "未读完"
+                return "\(repository.access.host) · \(label) \(items.count) / \(timeline.count) 项"
+            }
+            return "\(repository.access.host) · \(items.count) 项"
         case .failed: return "\(repository.access.host) · 图库读取失败"
         }
     }
@@ -211,7 +230,7 @@ struct HomeView: View {
             }
             Spacer(minLength: 0)
             navShortcut("艺术画册", icon: "book", id: "art-book") { showArtBook = true }
-                .disabled(!hasLoadedLibrary)
+                .disabled(timeline == nil || items.isEmpty)
             navShortcut("传图", icon: "qrcode", id: "phone-photo") { showPhonePhotos = true }
         }
     }
@@ -233,7 +252,7 @@ struct HomeView: View {
     private var content: some View {
         switch tab {
         case .gallery:
-            if hasLoadedLibrary {
+            if let timeline {
                 VStack(alignment: .leading, spacing: Tv.Dimen.spaceM) {
                     if case let .failed(message) = libraryState {
                         HStack(spacing: Tv.Dimen.spaceM) {
@@ -243,17 +262,16 @@ struct HomeView: View {
                         .foregroundStyle(Tv.Color.textSecondary)
                     }
                     GalleryTab(
-                        groups: yearGroups, library: items, revision: libraryRevision,
-                        focusedId: $focusedId, onOpen: openMedia
+                        timeline: timeline, library: items, revision: libraryRevision,
+                        focusedId: $focusedId, onOpen: openMedia, returnFocus: galleryReturnFocus,
+                        prioritize: { priorityYear = $0 }, retry: { self.timeline?.retry($0) }
                     )
                 }
             } else {
                 loadedContent(libraryState, title: "图库", retry: { libraryReload += 1 }) { EmptyView() }
             }
         case .albums:
-            loadedContent(albumState, title: "相册", retry: { albumReload += 1 }) {
-                CollectionsTab(collections: albumCollections, focusedId: $focusedId, emptyText: "还没有相册", onOpen: showCollection)
-            }
+            albumContent
         case .folders:
             collectionContent(folderCollections, emptyText: "还没有文件夹")
         case .people:
@@ -275,8 +293,13 @@ struct HomeView: View {
                            itemCount: $0.itemCount, subtitle: $0.subtitle, isPerson: false)
             }, emptyText: "飞牛相册还没有带位置的照片")
         case .favorites:
-            loadedContent(hasLoadedLibrary ? .ready : libraryState, title: "图库", retry: { libraryReload += 1 }) {
-                FavoritesTab(items: favoriteItems, focusedId: $focusedId, onOpen: openMedia)
+            loadedContent(timeline != nil ? .ready : libraryState, title: "图库", retry: { libraryReload += 1 }) {
+                let available = favoriteItems
+                if available.isEmpty, let timeline, !timeline.isComplete {
+                    centered(Text("图库尚未读完，请在图库查看进度或重试"))
+                } else {
+                    FavoritesTab(items: available, focusedId: $focusedId, onOpen: openMedia)
+                }
             }
         case .settings:
             SettingsTab(
@@ -284,7 +307,7 @@ struct HomeView: View {
                 displayAlbumIDs: displaySelection, openAlbumPicker: $openAlbumPicker,
                 previewPhotos: displayPhotos, screensaverStatus: displayStatus, focusedId: $focusedId,
                 onPreview: { if !displayLoading { showScreensaver() } },
-                onReloadAlbums: { albumReload += 1 }, onDisconnect: onDisconnect
+                onReloadAlbums: retryAlbums, onDisconnect: onDisconnect
             )
         }
     }
@@ -324,6 +347,7 @@ struct HomeView: View {
 
     private func openMedia(_ media: [MediaItem], _ index: Int) {
         guard media.indices.contains(index) else { return }
+        galleryReturnFocus = nil
         viewerReturnFocus = "media-\(media[index].id)"
         viewerReturnIndex = index
         viewer = ViewerSession(items: media, index: index)
@@ -340,6 +364,7 @@ struct HomeView: View {
             let nearest = remaining.isEmpty ? nil : remaining[min(viewerReturnIndex, remaining.count - 1)]
             focusedId = previousStillExists ? viewerReturnFocus : nearest.map { "media-\($0.id)" } ?? "tab-收藏"
         } else {
+            if tab == .gallery { galleryReturnFocus = viewerReturnFocus }
             focusedId = viewerReturnFocus ?? "tab-\(tab.rawValue)"
         }
     }
@@ -409,39 +434,170 @@ struct HomeView: View {
 
     private func reloadLibraryAndAlbums() {
         libraryReload += 1
-        albumReload += 1
+        refreshAlbums()
     }
 
     private func loadLibrary() async {
+        let revision = libraryReload
+        guard timeline?.revision != revision else { return }
         libraryState = .loading
         do {
-            let loaded = try await repository.getRecent()
-            try Task.checkCancellation()
-            guard repository.isActive else { return }
-            items = loaded
-            yearGroups = makeYearGroups(loaded)
-            hasLoadedLibrary = true
+            let years = try await repository.galleryYears()
+            guard repository.isActive, !Task.isCancelled, libraryReload == revision else { return }
+            timeline = GalleryTimeline(revision: revision, years: years)
+            items = []
             libraryRevision += 1
             libraryState = .ready
         } catch {
             guard repository.isActive, !Task.isCancelled else { return }
             let pending = await repository.hasPendingTwoFactor()
-            guard repository.isActive, !Task.isCancelled else { return }
+            guard repository.isActive, !Task.isCancelled, libraryReload == revision else { return }
             libraryState = .failed(pending ? "两步验证会话已过期，请断开后重新连接" : describe(error))
         }
     }
 
-    private func loadAlbums() async {
-        albumState = .loading
+    private func loadYear(_ request: GalleryTimeline.Request) async {
+        func publish(_ rows: [MediaItem], finished: Bool) throws {
+            guard !Task.isCancelled, repository.isActive, timeline?.generation == request.generation else {
+                throw CancellationError()
+            }
+            try timeline?.receive(rows, for: request, finished: finished)
+            items = timeline?.items ?? []
+            libraryRevision += 1
+        }
         do {
-            let loaded = try await repository.getAlbums()
-            try Task.checkCancellation()
-            guard repository.isActive else { return }
-            albums = loaded
-            albumState = .ready
+            let result = try await repository.galleryYear(request.year) { try publish($0, finished: false) }
+            try publish(result, finished: true)
         } catch {
             guard repository.isActive, !Task.isCancelled else { return }
-            albumState = .failed(describe(error))
+            timeline?.fail(request, message: describe(error))
+        }
+    }
+
+    private struct AlbumList {
+        var cursor = AlbumCursor<Album>()
+        var revision = 0
+        var error: String?
+        var paused = false
+        var needsAction: Bool { error != nil || paused }
+
+        mutating func resume() {
+            error = nil
+            paused = false
+            revision += 1
+        }
+    }
+
+    private var albums: [Album] {
+        AlbumSource.merge(personal.cursor.items, shared.cursor.items, excluding: deniedAlbumIDs)
+    }
+
+    private func collectionDetail(_ collection: Collection) -> some View {
+        CollectionDetailView(repository: repository, collection: collection, onAlbumDenied: denyAlbum) {
+            openCollection?.id == collection.id && !deniedAlbumIDs.contains(collection.rawId)
+        }
+    }
+
+    private func denyAlbum(_ id: String) {
+        deniedAlbumIDs.insert(id)
+        removeUnavailableAlbums([id])
+    }
+
+    private func removeUnavailableAlbums(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        repository.removeCachedAlbums(ids)
+        if let albumFocus, ids.contains(where: { albumFocus == "collection-album-\($0)" }) {
+            self.albumFocus = nil
+        }
+        if let current = openCollection, current.kind == .album, ids.contains(current.rawId) {
+            collectionReturnFocus = "refresh-albums"
+            openCollection = nil
+        }
+        guard !displayAlbumIDs.isDisjoint(with: ids) else { return }
+        // 使已批准的照片和仍在途的展示请求同时过期。其余获准的相册由新任务读取。
+        approvedPhotos = nil
+        displayRevision += 1
+        screensaverActive = false
+        if viewer?.slideshowTitle != nil { viewer = nil }
+    }
+
+    private var albumState: LoadState {
+        if personal.needsAction { return .failed("我的相册未读完 · " + (personal.error ?? "继续加载")) }
+        if shared.needsAction { return .failed("共享相册未读完 · " + (shared.error ?? "继续加载")) }
+        return personal.cursor.isComplete && shared.cursor.isComplete ? .ready : .loading
+    }
+
+    private var albumContent: some View {
+        VStack(alignment: .leading, spacing: Tv.Dimen.spaceM) {
+            HStack(spacing: Tv.Dimen.spaceM) {
+                HStack(spacing: Tv.Dimen.spaceM) {
+                    Text("共 \(albums.count) 本").font(.system(size: Tv.Font.body))
+                    albumStatus(.personal, state: $personal)
+                    albumStatus(.shared, state: $shared)
+                    Spacer()
+                }
+                .focusSection()
+                retryButton("刷新", focus: $focusedId, key: "refresh-albums", action: refreshAlbums)
+            }
+            .foregroundStyle(Tv.Color.textSecondary)
+            CollectionsTab(collections: albumCollections, focusedId: $focusedId,
+                           emptyText: albumState == .ready ? "还没有相册" : "", onOpen: showCollection)
+        }
+    }
+
+    @ViewBuilder
+    private func albumStatus(_ source: AlbumSource, state: Binding<AlbumList>) -> some View {
+        let current = state.wrappedValue
+        if !current.cursor.isComplete {
+            let label = current.needsAction ? "未读完" : "正在读取"
+            Text("\(source.rawValue)\(label) · \(current.cursor.items.count) 本")
+                .font(.system(size: Tv.Font.caption))
+            if current.needsAction {
+                retryButton(current.paused ? "继续加载" : "重试", focus: $focusedId, key: "retry-\(source.rawValue)") {
+                    state.wrappedValue.resume()
+                    focusedId = albumFocus ?? albumCollections.first.map { "collection-\($0.id)" } ?? "tab-\(tab.rawValue)"
+                }
+            }
+        }
+    }
+
+    private func retryAlbums() {
+        if personal.needsAction { personal.resume() }
+        if shared.needsAction { shared.resume() }
+    }
+
+    private func refreshAlbums() {
+        repository.clearAlbumCache()
+        deniedAlbumIDs.removeAll()
+        approvedPhotos = nil
+        displayRevision += 1
+        screensaverActive = false
+        if viewer?.slideshowTitle != nil { viewer = nil }
+        albumFocus = nil
+        personal = AlbumList(revision: personal.revision + 1)
+        shared = AlbumList(revision: shared.revision + 1)
+    }
+
+    private func loadAlbums(_ source: AlbumSource, state: Binding<AlbumList>) async {
+        let revision = state.wrappedValue.revision
+        guard !state.wrappedValue.needsAction else { return }
+        var batch = AlbumBatch(start: state.wrappedValue.cursor.offset)
+        do {
+            while !state.wrappedValue.cursor.isComplete {
+                let offset = state.wrappedValue.cursor.offset
+                guard batch.canRequest(offset: offset) else { state.wrappedValue.paused = true; return }
+                let page = try await repository.albumPage(source, offset: offset)
+                guard repository.isActive, !Task.isCancelled, state.wrappedValue.revision == revision else { return }
+                try state.wrappedValue.cursor.append(page)
+            }
+        } catch {
+            guard repository.isActive, !Task.isCancelled, state.wrappedValue.revision == revision else { return }
+            if albumAccessDenied(error) {
+                let removed = state.wrappedValue.cursor.revoke()
+                // 另一个来源仍可核实的相册保留，重试本来源时从第一页重新检查权限。
+                removeUnavailableAlbums(removed.subtracting(albums.map(\.id)))
+            }
+            state.wrappedValue.error = describe(error)
         }
     }
 
@@ -501,7 +657,10 @@ struct HomeView: View {
     }
 
     private var displaySource: DisplaySource {
-        DisplaySource(albumIDs: displayAlbumIDs, albumState: albumState, revision: displayRevision)
+        // 共享列表加载失败时，已在个人列表核实的展示相册仍可使用。
+        let available = displayAlbumIDs.subtracting(deniedAlbumIDs)
+        let verified = available.isSubset(of: Set(personal.cursor.items.map(\.id)))
+        return DisplaySource(albumIDs: available, albumState: verified ? .ready : albumState, revision: displayRevision)
     }
 
     private var displaySelection: Binding<Set<String>> {
@@ -529,6 +688,7 @@ struct HomeView: View {
         if displayAlbumIDs.isEmpty { return "请先选择客厅展示相册" }
         if displayLoading { return "正在读取展示相册…" }
         if case let .failed(message) = displayLoadState { return message }
+        if !displayAlbumIDs.isDisjoint(with: deniedAlbumIDs) { return "部分展示相册已无法访问，请刷新相册" }
         return displayPhotos.isEmpty ? "所选相册没有可展示的照片" : ""
     }
 
@@ -540,22 +700,23 @@ struct HomeView: View {
         displayLoadState = source.albumState
         guard source.albumState == .ready else { return }
         displayLoadState = .loading
-        do {
-            let available = albums.filter { source.albumIDs.contains($0.id) }
-            var seen = Set<String>()
-            var photos: [MediaItem] = []
-            for album in available {
-                let media = try await repository.getAlbumMedia(albumId: album.id, requireFresh: true)
+        var seen = Set<String>()
+        var photos: [MediaItem] = []
+        for album in albums where source.albumIDs.contains(album.id) {
+            do {
+                let media = try await repository.displayAlbumMedia(album)
                 try Task.checkCancellation()
                 guard repository.isActive, displaySource == source else { return }
                 photos += media.filter { $0.type == .photo && seen.insert($0.id).inserted }
+            } catch {
+                guard repository.isActive, !Task.isCancelled, displaySource == source else { return }
+                if albumAccessDenied(error) { denyAlbum(album.id) }
+                else { displayLoadState = .failed(describe(error)) }
+                return
             }
-            approvedPhotos = ApprovedPhotos(source: source, items: photos, memories: FamilyReview.build(from: photos))
-            displayLoadState = .ready
-        } catch {
-            guard repository.isActive, !Task.isCancelled, displaySource == source else { return }
-            displayLoadState = .failed(describe(error))
         }
+        approvedPhotos = ApprovedPhotos(source: source, items: photos, memories: FamilyReview.build(from: photos))
+        displayLoadState = .ready
     }
 
     private var familySection: some View {
@@ -568,7 +729,7 @@ struct HomeView: View {
                 touch()
             },
             onRetry: {
-                if case .failed = albumState { albumReload += 1 }
+                if case .failed = displaySource.albumState { retryAlbums() }
                 else { displayRevision += 1 }
             },
             onPlay: { memory in
@@ -606,11 +767,14 @@ private func makeYearGroups(_ items: [MediaItem]) -> [YearGroup] {
 }
 
 private struct GalleryTab: View {
-    let groups: [YearGroup]
+    let timeline: GalleryTimeline
     let library: [MediaItem]
     let revision: Int
     var focusedId: FocusState<String?>.Binding
     var onOpen: ([MediaItem], Int) -> Void
+    let returnFocus: String?
+    var prioritize: (Int?) -> Void
+    var retry: (Int?) -> Void
 
     @State private var year: Int?
     @State private var month: Int?
@@ -618,20 +782,26 @@ private struct GalleryTab: View {
     @State private var searching = false
     @State private var filter = GalleryFilter()
     @State private var results: [MediaItem] = []
+    @State private var processed: SearchRequest?
+
+    private struct SearchRequest: Equatable {
+        let filter: GalleryFilter
+        let generation: UUID
+        let revision: Int
+    }
+
+    private var scope: Int? { searching ? filter.year : year }
+    private var complete: Bool {
+        if let scope { return timeline.complete.contains(scope) }
+        return timeline.isComplete
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Tv.Dimen.spaceM) {
             if searching {
                 searchControls
-                ScrollView {
-                    Text(results.isEmpty ? "没有符合条件的媒体" : "找到 \(results.count) 项")
-                        .font(.system(size: Tv.Font.caption))
-                        .foregroundStyle(Tv.Color.textSecondary)
-                    MediaGrid(items: results, focusedId: focusedId, onOpen: onOpen)
-                        .padding(.bottom, Tv.Dimen.spaceXl)
-                }
-                .onChange(of: filter, initial: true) { _, value in results = value.apply(to: library) }
-                .onChange(of: revision) { _, _ in results = filter.apply(to: library) }
+                coverage
+                searchResults
             } else {
                 HStack(spacing: Tv.Dimen.spaceM) {
                     if year != nil {
@@ -641,7 +811,6 @@ private struct GalleryTab: View {
                             .tvFocus(focusedId.wrappedValue == "gallery-back")
                     }
                     Button {
-                        results = filter.apply(to: library)
                         searching = true
                         focusedId.wrappedValue = "gallery-query"
                     } label: {
@@ -651,10 +820,87 @@ private struct GalleryTab: View {
                     .focused(focusedId, equals: "gallery-search")
                     .tvFocus(focusedId.wrappedValue == "gallery-search")
                 }
-                ScrollView { timeline.padding(.bottom, Tv.Dimen.spaceXl) }
+                coverage
+                ScrollView { calendarGrid.padding(.bottom, Tv.Dimen.spaceXl) }
+            }
+        }
+        .onChange(of: scope, initial: true) { _, selected in prioritize(selected) }
+        .onChange(of: timeline.revision) { _, _ in
+            if let year, !timeline.years.contains(where: { $0.year == year }) {
+                self.year = nil
+                month = nil
+                day = nil
+            }
+            if let selected = filter.year, !timeline.years.contains(where: { $0.year == selected }) {
+                filter.year = nil
             }
         }
         .onExitCommand(perform: year != nil || searching ? exitLevel : nil)
+    }
+
+    @ViewBuilder
+    private var coverage: some View {
+        if !complete {
+            let loaded = scope.map { timeline.media[$0]?.count ?? 0 } ?? library.count
+            let total = timeline.years.first { $0.year == scope }?.count ?? timeline.count
+            let name = scope.map { "\(String($0)) 年" } ?? "全部年份"
+            HStack(spacing: Tv.Dimen.spaceM) {
+                Text("\(name) · 已加载 \(loaded) / \(total) 项")
+                if let failure = timeline.failure(in: scope) {
+                    Text("未读完 · \(failure)").lineLimit(1)
+                    retryButton(focus: focusedId, key: "retry-year") {
+                        // 按钮随重试消失时，焦点留在当前筛选区。
+                        focusedId.wrappedValue = searching ? "gallery-year" : "gallery-search"
+                        retry(scope)
+                    }
+                } else {
+                    Text("正在加载…")
+                }
+            }
+            .font(.system(size: Tv.Font.caption))
+            .foregroundStyle(Tv.Color.textSecondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .focusSection()
+        }
+    }
+
+    private var searchResults: some View {
+        let changes = filter.year.map { timeline.updates[$0] ?? 0 } ?? revision
+        let request = SearchRequest(filter: filter, generation: timeline.generation, revision: changes)
+        let visible = processed?.filter == filter && processed?.generation == timeline.generation ? results : []
+        return ScrollViewReader { proxy in
+            ScrollView {
+                Text(processed != request ? "正在查找…" :
+                    (complete && visible.isEmpty ? "没有符合条件的媒体" : "已找到 \(visible.count) 项"))
+                    .font(.system(size: Tv.Font.caption))
+                    .foregroundStyle(Tv.Color.textSecondary)
+                MediaGrid(items: visible, focusedId: focusedId, onOpen: onOpen)
+                    .padding(.bottom, Tv.Dimen.spaceXl)
+            }
+            // 只剩一张照片时，它可能不在年份菜单的正下方。整行都可引导焦点进入结果。
+            .focusSection()
+            .task(id: request) {
+                let candidates = request.filter.year.map { timeline.media[$0] ?? [] } ?? library
+                let worker = Task.detached(priority: .userInitiated) {
+                    request.filter.apply(to: candidates)
+                }
+                let matches = await withTaskCancellationHandler {
+                    await worker.value
+                } onCancel: { worker.cancel() }
+                guard !Task.isCancelled, filter == request.filter else { return }
+                let focus = focusedId.wrappedValue
+                results = matches
+                processed = request
+                if let focus, focus.hasPrefix("media-"), matches.contains(where: { "media-\($0.id)" == focus }) {
+                    proxy.scrollTo(focus)
+                }
+            }
+            .onChange(of: returnFocus) { _, key in
+                guard let key else { return }
+                proxy.scrollTo(key, anchor: .center)
+                focusedId.wrappedValue = key
+            }
+        }
     }
 
     private var searchControls: some View {
@@ -670,7 +916,7 @@ private struct GalleryTab: View {
             Menu {
                 Picker("拍摄年份", selection: $filter.year) {
                     Text("全部年份").tag(nil as Int?)
-                    ForEach(groups.filter { $0.year > 0 }) { group in
+                    ForEach(timeline.years) { group in
                         Text("\(String(group.year)) 年").tag(Optional(group.year))
                     }
                 }
@@ -705,32 +951,24 @@ private struct GalleryTab: View {
     }
 
     @ViewBuilder
-    private var timeline: some View {
-        if let year, let group = groups.first(where: { $0.year == year }) {
-            if year == 0 {
-                MediaGrid(items: group.items, focusedId: focusedId, onOpen: onOpen)
-            } else {
-                let months = buckets(group.items, component: .month)
-                if let month, let monthItems = months[month] {
-                    let days = buckets(monthItems, component: .day)
-                    if let day, let photos = days[day] {
-                        MediaGrid(items: photos, focusedId: focusedId, onOpen: onOpen)
-                    } else {
-                        dates(days.keys.sorted(by: >), unit: "日", count: { days[$0]?.count ?? 0 }) {
-                            day = $0
-                        }
-                    }
+    private var calendarGrid: some View {
+        if let year {
+            let months = buckets(timeline.media[year] ?? [], component: .month)
+            if let month, let monthItems = months[month] {
+                let days = buckets(monthItems, component: .day)
+                if let day, let photos = days[day] {
+                    MediaGrid(items: photos, focusedId: focusedId, onOpen: onOpen)
                 } else {
-                    dates(months.keys.sorted(by: >), unit: "月", count: { months[$0]?.count ?? 0 }) {
-                        month = $0
-                    }
+                    dates(days.keys.sorted(by: >), unit: "日", count: { days[$0]?.count ?? 0 }) { day = $0 }
                 }
+            } else {
+                dates(months.keys.sorted(by: >), unit: "月", count: { months[$0]?.count ?? 0 }) { month = $0 }
             }
-        } else if groups.isEmpty {
+        } else if timeline.years.isEmpty {
             Text("图库为空")
         } else {
-            dates(groups.map(\.year), unit: "年", count: { key in
-                groups.first(where: { $0.year == key })?.items.count ?? 0
+            dates(timeline.years.map(\.year), unit: "年", count: { key in
+                timeline.years.first(where: { $0.year == key })?.count ?? 0
             }) { year = $0 }
         }
     }
@@ -815,6 +1053,7 @@ private struct MediaGrid: View {
                 MediaCard(item: item, focusedId: focusedId) {
                     onOpen(items, items.firstIndex(where: { $0.id == item.id }) ?? 0)
                 }
+                .id("media-\(item.id)")
             }
         }
     }
@@ -955,12 +1194,19 @@ private struct CollectionCard: View {
 struct CollectionDetailView: View {
     let repository: FnOsRepository
     let collection: HomeView.Collection
+    let onAlbumDenied: (String) -> Void
+    let isCurrentAlbum: () -> Bool
 
     @Environment(\.dismiss) private var dismiss
     @State private var viewer: HomeView.ViewerSession?
     @State private var viewerReturnFocus: String?
     @State private var children: [NasFolder] = []
-    @State private var media: [MediaItem] = []
+    @State private var collectionMedia: [MediaItem] = []
+    @State private var mediaGroups: [YearGroup] = []
+    @State private var album = AlbumCursor<MediaItem>()
+    @State private var albumPaused = false
+    @State private var albumFocus: String?
+    private var media: [MediaItem] { collection.kind == .album ? album.items : collectionMedia }
     @State private var state: LoadState = .loading
     @State private var revision = 0
     @FocusState private var focusedId: String?
@@ -968,16 +1214,21 @@ struct CollectionDetailView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Tv.Dimen.spaceM) {
             header
-            switch state {
-            case .loading:
-                Text("正在加载媒体…")
-                    .font(.system(size: Tv.Font.body))
-                    .foregroundStyle(Tv.Color.textSecondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            case let .failed(message):
-                loadFailure(title: "媒体加载失败", message: message, focus: $focusedId) { revision += 1 }
-            case .ready:
-                loadedMedia
+            if collection.kind == .album {
+                if !album.isComplete { albumProgress }
+                if album.isComplete || !media.isEmpty { loadedMedia } else { Spacer() }
+            } else {
+                switch state {
+                case .loading:
+                    Text("正在加载媒体…")
+                        .font(.system(size: Tv.Font.body))
+                        .foregroundStyle(Tv.Color.textSecondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                case let .failed(message):
+                    loadFailure(title: "媒体加载失败", message: message, focus: $focusedId) { revision += 1 }
+                case .ready:
+                    loadedMedia
+                }
             }
         }
         .padding(.horizontal, Tv.Dimen.screenPadding)
@@ -992,7 +1243,36 @@ struct CollectionDetailView: View {
             ) { viewer = nil }
                 .preferredColorScheme(.dark)
         }
+        .onChange(of: media.count) { _, _ in mediaGroups = makeYearGroups(media) }
+        .onChange(of: focusedId) { _, key in
+            if let key, key.hasPrefix("media-") { albumFocus = key }
+        }
         .task(id: revision) { await load() }
+    }
+
+    private var albumProgress: some View {
+        HStack(spacing: Tv.Dimen.spaceM) {
+            Text("已加载 \(album.items.count) 项")
+            if albumPaused {
+                retryButton("继续加载", focus: $focusedId, key: "album-more", action: resumeAlbum)
+            } else if case let .failed(message) = state {
+                Text("相册未读完 · \(message)").lineLimit(1)
+                retryButton(focus: $focusedId, key: "album-retry", action: resumeAlbum)
+            } else {
+                Text("正在加载…")
+            }
+        }
+        .font(.system(size: Tv.Font.caption))
+        .foregroundStyle(Tv.Color.textSecondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .focusSection()
+    }
+
+    private func resumeAlbum() {
+        state = .loading
+        albumPaused = false
+        revision += 1
+        if let albumFocus { focusedId = albumFocus }
     }
 
     private var header: some View {
@@ -1040,7 +1320,7 @@ struct CollectionDetailView: View {
                             ForEach(children) { folder in folderLink(folder) }
                         }
                     }
-                    ForEach(makeYearGroups(media)) { group in
+                    ForEach(mediaGroups) { group in
                         VStack(alignment: .leading, spacing: Tv.Dimen.spaceM) {
                             Text(group.year == 0 ? "未知年份" : "\(String(group.year)) 年")
                                 .font(.system(size: Tv.Font.section, weight: .bold))
@@ -1089,12 +1369,23 @@ struct CollectionDetailView: View {
     }
 
     private func load() async {
-        guard state != .ready else { return }
+        guard state != .ready, !albumPaused else { return }
+        if case .failed = state, collection.kind == .album { return }
         state = .loading
         do {
             let loaded: (children: [NasFolder], media: [MediaItem])
             switch collection.kind {
-            case .album: loaded = ([], try await repository.getAlbumMedia(albumId: collection.rawId))
+            case .album:
+                var batch = AlbumBatch(start: album.offset)
+                while !album.isComplete {
+                    guard batch.canRequest(offset: album.offset) else { albumPaused = true; return }
+                    let page = try await repository.albumMediaPage(albumId: collection.rawId, offset: album.offset)
+                    guard repository.isActive, !Task.isCancelled, isCurrentAlbum() else { return }
+                    try album.append(page, minimum: collection.itemCount)
+                }
+                repository.cacheCompleteAlbum(album, albumId: collection.rawId)
+                state = .ready
+                return
             case .folder:
                 async let subfolders = repository.getFolders(parentPath: collection.rawId)
                 async let files = repository.getFolderMedia(folderId: collection.rawId)
@@ -1106,10 +1397,18 @@ struct CollectionDetailView: View {
             try Task.checkCancellation()
             guard repository.isActive else { return }
             children = loaded.children
-            media = loaded.media
+            collectionMedia = loaded.media
             state = .ready
         } catch {
             guard repository.isActive, !Task.isCancelled else { return }
+            if collection.kind == .album, albumAccessDenied(error) {
+                guard isCurrentAlbum() else { return }
+                _ = album.revoke()
+                mediaGroups = []
+                viewer = nil
+                onAlbumDenied(collection.rawId)
+                return
+            }
             state = .failed(FnOsApi.describe(error, access: repository.access))
         }
     }
@@ -1208,9 +1507,14 @@ private struct SettingsTab: View {
                     case .loading:
                         Text("正在加载相册…")
                     case let .failed(message):
-                        loadFailure(title: "相册加载失败", message: message, focus: $pickerFocus, retry: onReloadAlbums)
+                        HStack(spacing: Tv.Dimen.spaceM) {
+                            Text(message).lineLimit(1)
+                            retryButton(focus: $pickerFocus, key: "retry-albums", action: onReloadAlbums)
+                        }
                     case .ready:
                         if albums.isEmpty { Text("暂无相册") }
+                    }
+                    LazyVStack(alignment: .leading, spacing: Tv.Dimen.spaceM) {
                         ForEach(albums) { album in
                             let selected = displayAlbumIDs.contains(album.id)
                             let key = "display-album-\(album.id)"

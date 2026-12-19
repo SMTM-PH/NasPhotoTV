@@ -12,7 +12,8 @@
 | 项 | 事实 |
 |---|---|
 | Android 客户端 | `app/`，包名 `com.nasphoto.tv`，Kotlin + Jetpack Compose，**单 Activity**（`MainActivity.kt`），无 Fragment、无 navigation-compose |
-| 版本 | Android `1.2.16`（versionCode 22，`app/build.gradle.kts`）；tvOS `1.2.15`（build 21，`apple/`） |
+| Android 兼容版 | `legacy/`，独立包名 `com.nasphoto.tv.legacy`，Kotlin + Android 原生控件，入口 `LegacyActivity.kt` |
+| 版本 | Android 两个模块均为 `1.2.17`（versionCode 23），tvOS `1.2.15`（build 21，`apple/`） |
 | tvOS 客户端 | `apple/NasPhotoTV/`，SwiftUI，见 `apple/README.md` |
 | 数据源 | **真实飞牛 fnOS NAS**：局域网发现、WSS 登录、签名 HTTP、AccessToken 串流原片；不是 Mock |
 | 设计画布 | 10-foot UI，按 960×540 dp 归一化（`ui/theme/TvDensity.kt`），1920×1080 为验收基准 |
@@ -105,7 +106,7 @@ FnOsPhotoLocation` 等，对外提供时间线、相册、人物、文件夹、�
   焦点放大要预留空间避免被父容器 clip（`ui/common/FocusCard.kt` 与 `TvFocusRing.kt` 是范例）。
 - 所有中文文案**直接写中文字符串**，不用 stringRes（原型优先速度）。
 - 每个 Screen 至少一个 `@Preview(widthDp = 1920, heightDp = 1080)`。
-- `minSdk 24`（Android 7.0），`java.time` 通过 core library desugaring 提供；
+- 主版 `minSdk 23`（Android 6.0），`java.time` 通过 core library desugaring 提供。兼容版 `minSdk 14`（Android 4.0）。
   `compileOptions` 与 `jvmTarget` 均为 17。
 - 长按/双击/手势不支持；屏保首次按键只退出，不触发下层动作。
 
@@ -188,7 +189,7 @@ export GRADLE_USER_HOME=/vol3/1000/project/.tools/gradle-home
 | `DESIGN.md` | 设计规范：token、布局、焦点、屏保、动效、可访问性 |
 | `docs/acceptance.md` | 按页面列出的验收清单 |
 | `docs/appearance/` | 外观设计与视觉稿：`README.md`、`tokens.json` / `tokens.css`、`preview.html`、`tvOS.md` |
-| `docs/releases/` | 历史发布说明（`v1.2.0.md` … `v1.2.14.md`） |
+| `docs/releases/` | 历史发布说明（`v1.2.0.md` … `v1.2.17.md`） |
 | `apple/README.md` | tvOS 版本构建、签名与分发 |
 
 > `README.md` 已移除版本更新日志，历史版本信息在 `docs/releases/`。

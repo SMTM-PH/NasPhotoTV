@@ -82,65 +82,43 @@ final class FnOsRepository {
 
     // MARK: - 时间线 / 相册
 
-    /// 先按年读取，跨日分页不完整时按时间线逐日补齐。
-    func getRecent(limit: Int = .max) async throws -> [MediaItem] {
-        guard limit > 0 else { return [] }
-        if limit != .max {
-            return try await galleryRange("1970:01:01", "2099:12:31", limit: limit)
-        }
+    func galleryYears() async throws -> [GalleryYear] {
         let timeline = try await api.getJson("/p/api/v1/gallery/timeline")
-        var days: [String: Int] = [:]
-        for day in try Self.requiredList(timeline, context: "图库时间线") {
-            try Task.checkCancellation()
-            let year = day.int("year")
-            let month = day.int("month")
-            let date = day.int("day")
-            let count = day.int("itemCount", -1)
-            let calendar = Calendar(identifier: .gregorian)
-            let components = DateComponents(year: year, month: month, day: date)
-            guard (1...9999).contains(year), components.isValidDate(in: calendar), count >= 0 else {
-                throw FnOsError("图库时间线包含无效日期或数量")
-            }
-            if count > 0 {
-                let key = String(format: "%04d:%02d:%02d", year, month, date)
-                days[key] = max(days[key, default: 0], count)
-            }
-        }
+        try Task.checkCancellation()
+        return try GalleryYear.parse(Self.requiredList(timeline, context: "图库时间线"))
+    }
 
-        let years = Dictionary(grouping: days.keys.sorted(by: >)) { String($0.prefix(4)) }
-        var library = LinkedHashMap()
-        for year in years.keys.sorted(by: >) {
-            guard let dates = years[year] else { continue }
-            let expected = dates.reduce(0) { $0 + days[$1, default: 0] }
-            do {
-                let items = try await galleryRange("\(year):01:01", "\(year):12:31", expected: expected)
-                items.forEach { library.putIfAbsent($0) }
-            } catch is IncompleteRange {
-                for date in dates {
-                    do {
-                        let items = try await galleryRange(date, date, expected: days[date])
-                        items.forEach { library.putIfAbsent($0) }
-                    } catch is IncompleteRange {
-                        throw FnOsError("图库未读取完整（\(date)），请刷新后重试")
-                    }
+    /// 一次仅加载一年。年份接口缺页、越界或重复时，仍按时间线逐日补齐。
+    func galleryYear(
+        _ year: GalleryYear, progress: ([MediaItem]) throws -> Void
+    ) async throws -> [MediaItem] {
+        let prefix = String(format: "%04d", year.year)
+        do {
+            return try await galleryRange("\(prefix):01:01", "\(prefix):12:31", expected: year.count, progress: progress)
+        } catch is IncompleteRange {
+            var collected = LinkedHashMap()
+            for date in year.days.keys.sorted(by: >) {
+                do {
+                    let items = try await galleryRange(date, date, expected: year.days[date] ?? 0) { _ in }
+                    items.forEach { collected.putIfAbsent($0) }
+                    if collected.count % Self.galleryPageSize < items.count { try progress(collected.values) }
+                } catch is IncompleteRange {
+                    throw FnOsError("图库未读取完整（\(date)），请重试")
                 }
             }
+            guard collected.count == year.count else { throw FnOsError("该年图库数量不符，请重试") }
+            return collected.values.sorted(by: Self.newer)
         }
-        guard library.count >= days.values.reduce(0, +) else {
-            throw FnOsError("图库未读取完整，请刷新后重试")
-        }
-        let result = library.values.sorted(by: Self.newer)
-        return result
     }
 
     private struct IncompleteRange: Error {}
 
     private func galleryRange(
-        _ start: String, _ end: String, expected: Int? = nil, limit: Int = .max
+        _ start: String, _ end: String, expected: Int, progress: ([MediaItem]) throws -> Void
     ) async throws -> [MediaItem] {
         var collected = LinkedHashMap()
         var offset = 0
-        while collected.count < limit {
+        while collected.count < expected {
             try Task.checkCancellation()
             let data = try await api.getJson(Self.galleryList, params: [
                 KeyValue("start_time", "\(start) 00:00:00"),
@@ -149,26 +127,20 @@ final class FnOsRepository {
                 KeyValue("offset", String(offset)),
                 KeyValue("mode", "index"),
             ])
+            try Task.checkCancellation()
             let page = try Self.requiredList(data, context: "图库")
-            if page.isEmpty { break }
             let before = collected.count
             for json in page {
-                guard let item = Self.parseMedia(json, baseUrl: access.baseUrl) else { continue }
-                if expected != nil {
-                    let date = Self.isoDate(item.dateTaken).replacingOccurrences(of: "-", with: ":")
-                    guard date >= start, date <= end else { throw IncompleteRange() }
-                }
+                guard let item = Self.parseMedia(json, baseUrl: access.baseUrl) else { throw IncompleteRange() }
+                let date = Self.isoDate(item.dateTaken)
+                guard date >= start, date <= end else { throw IncompleteRange() }
                 collected.putIfAbsent(item)
             }
+            guard before < collected.count, collected.count <= expected else { throw IncompleteRange() }
             offset += page.count
-            if let expected, collected.count >= expected { break }
-            if before == collected.count {
-                if expected != nil { throw IncompleteRange() }
-                throw FnOsError("图库未正确翻页，请刷新后重试")
-            }
+            if collected.count < expected { try progress(collected.values) }
         }
-        if let expected, collected.count < expected { throw IncompleteRange() }
-        return Array(collected.values.prefix(limit))
+        return collected.values.sorted(by: Self.newer)
     }
 
     private static func requiredList(_ data: Json, context: String) throws -> [Json] {
@@ -178,80 +150,56 @@ final class FnOsRepository {
         return list.map(Json.init)
     }
 
-    /// 自己的 + 收到分享的相册列表。
-    func getAlbums() async throws -> [Album] {
-        let own = try await api.getJson(
-            Self.albumList,
-            params: [
-                KeyValue("sort_direction", "desc"),
-                KeyValue("sort_by", "date_time"),
-                KeyValue("offset", "0"),
-                KeyValue("limit", "300"),
-            ],
-        )
-        if own.int("total", -1) != 0 { _ = try Self.requiredList(own, context: "相册") }
-        // 共享相册是独立路由；失败不影响自己的相册
-        let shared = try? await api.getJson(
-            Self.sharedAlbums,
-            params: [
-                KeyValue("offset", "0"),
-                KeyValue("limit", "300"),
-                KeyValue("sort_by", "share_mod_time"),
-                KeyValue("sort_direction", "desc"),
-            ],
-        )
-        var seen = Set<String>()
-        var out: [Album] = []
-        for album in Self.parseAlbums(own, baseUrl: access.baseUrl) + Self.parseAlbums(shared, baseUrl: access.baseUrl) {
-            if seen.insert(album.id).inserted { out.append(album) }
-        }
-        return out
+    func albumPage(_ source: AlbumSource, offset: Int) async throws -> AlbumPage<Album> {
+        let shared = source == .shared
+        let response = try await api.getJson(shared ? Self.sharedAlbums : Self.albumList, params: [
+            KeyValue("sort_direction", "desc"),
+            KeyValue("sort_by", shared ? "share_mod_time" : "date_time"),
+            KeyValue("offset", String(offset)),
+            KeyValue("limit", "300"),
+        ])
+        try Task.checkCancellation()
+        return try AlbumPage(response) { Self.parseAlbum($0, baseUrl: access.baseUrl) }
     }
 
-    /// 某个相册下的全部媒体（按拍摄时间倒序，逐页拉全）。
-    func getAlbumMedia(albumId: String, requireFresh: Bool = false) async throws -> [MediaItem] {
-        if !requireFresh, let cached = albumCache[albumId] { return cached }
-        var collected = LinkedHashMap()
-        var offset = 0
-        var total = -1
-        while true {
-            try Task.checkCancellation()
-            let data = try await api.getJson(
-                Self.albumPhotos,
-                params: [
-                    KeyValue("album_id", albumId),
-                    KeyValue("sort_by", "date_time"),
-                    KeyValue("sort_direction", "desc"),
-                    KeyValue("offset", String(offset)),
-                    KeyValue("limit", String(Self.albumPageSize)),
-                ],
-            )
-            try Task.checkCancellation()
-            // 只信任「> 0」的 total：部分版本对 album/photos 不返回 total 或默认 0，
-            // 若把 0 当成终点会在第一页就误停。
-            if total <= 0 {
-                let reported = data.int("total", -1)
-                if reported > 0 { total = reported }
-            }
-            let rawPage = data.int("total", -1) == 0 && data.raw["list"] == nil
-                ? [] : try Self.requiredList(data, context: "相册媒体")
-            let page = rawPage.compactMap { json -> MediaItem? in
-                guard let item = Self.parseMedia(json, baseUrl: access.baseUrl) else { return nil }
-                var copy = item
-                copy.albumId = albumId
-                return copy
-            }
-            let before = collected.count
-            for item in page { collected.putIfAbsent(item) }
-            offset += rawPage.count
-            if rawPage.isEmpty { break }
-            if total > 0 && collected.count >= total { break }
-            if collected.count == before { break } // 整页都是重复项：边界异常
-            if offset >= Self.maxAlbumItems { break }
+    func albumMediaPage(albumId: String, offset: Int) async throws -> AlbumPage<MediaItem> {
+        let response = try await api.getJson(Self.albumPhotos, params: [
+            KeyValue("album_id", albumId),
+            KeyValue("sort_by", "date_time"),
+            KeyValue("sort_direction", "desc"),
+            KeyValue("offset", String(offset)),
+            KeyValue("limit", String(Self.albumPageSize)),
+        ])
+        try Task.checkCancellation()
+        return try AlbumPage(response) { json in
+            guard var item = Self.parseMedia(json, baseUrl: access.baseUrl) else { return nil }
+            item.albumId = albumId
+            return item
         }
-        let result = collected.values
-        albumCache[albumId] = result
-        return result
+    }
+
+    func clearAlbumCache() { albumCache.removeAll() }
+
+    func removeCachedAlbums(_ ids: Set<String>) {
+        for id in ids { albumCache.removeValue(forKey: id) }
+    }
+
+    func cacheCompleteAlbum(_ cursor: AlbumCursor<MediaItem>, albumId: String) {
+        guard isActive, cursor.isComplete else { return }
+        albumCache[albumId] = cursor.items
+    }
+
+    /// 自动展示不能使用分页中间态或历史缓存。无交互的后台读取也必须有请求上限。
+    func displayAlbumMedia(_ album: Album) async throws -> [MediaItem] {
+        var cursor = AlbumCursor<MediaItem>()
+        for _ in 0..<1000 {
+            try Task.checkCancellation()
+            guard isActive else { throw CancellationError() }
+            let page = try await albumMediaPage(albumId: album.id, offset: cursor.offset)
+            try cursor.append(page, minimum: album.itemCount)
+            if cursor.isComplete { return cursor.items }
+        }
+        throw FnOsError("展示相册页数过多，尚未读完")
     }
 
     // MARK: - 解析
@@ -330,33 +278,34 @@ final class FnOsRepository {
         )
     }
 
-    private static func parseAlbums(_ data: Json?, baseUrl: String) -> [Album] {
-        guard let data else { return [] }
-        return data.array("list").compactMap { json in
-            let id = json.int64("albumId")
-            guard id > 0 else { return nil }
-            let owner = json.string("ownerName")
-            return Album(
-                id: String(id),
-                name: json.string("albumName").isEmpty ? "未命名相册" : json.string("albumName"),
-                coverUrl: absolute(
-                    json.string("posterImgUrl").isEmpty ? json.string("posterUrl") : json.string("posterImgUrl"),
-                    baseUrl: baseUrl,
-                ),
-                itemCount: json.int("photoCount") + json.int("videoCount"),
-                subtitle: owner.isEmpty ? "" : "来自 \(owner)",
-            )
-        }
+    private static func parseAlbum(_ json: Json, baseUrl: String) -> Album? {
+        let id = json.int64("albumId")
+        guard id > 0 else { return nil }
+        let owner = json.string("ownerName")
+        return Album(
+            id: String(id),
+            name: json.string("albumName").isEmpty ? "未命名相册" : json.string("albumName"),
+            coverUrl: absolute(
+                json.string("posterImgUrl").isEmpty ? json.string("posterUrl") : json.string("posterImgUrl"),
+                baseUrl: baseUrl,
+            ),
+            itemCount: json.int("photoCount") + json.int("videoCount"),
+            subtitle: owner.isEmpty ? "" : "来自 \(owner)",
+        )
     }
+
+    private static let calendarDate: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
 
     private static func parseDate(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         guard trimmed.count >= 10 else { return nil }
         let head = String(trimmed.prefix(10)).replacingOccurrences(of: ":", with: "-")
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.date(from: head)
+        return calendarDate.date(from: head)
     }
 
     private static func durationMs(_ json: Json) -> Int64 {
@@ -382,8 +331,6 @@ final class FnOsRepository {
 
     /// 相册分页的单页大小：实测服务端单页最多 500，沿用该值即可少走往返。
     private static let albumPageSize = 500
-    /// 单个相册的分页兜底上限，防止服务端异常（如 total 缺失且永不返回空页）时无限拉取。
-    private static let maxAlbumItems = 20_000
     private static let galleryPageSize = 500
 
     private static let galleryList = "/p/api/v1/gallery/getList"
@@ -858,9 +805,6 @@ extension FnOsRepository {
 
     private static func isoDate(_ date: Date?) -> String {
         guard let date else { return "" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        return calendarDate.string(from: date).replacingOccurrences(of: "-", with: ":")
     }
 }

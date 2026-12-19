@@ -24,9 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
@@ -36,19 +34,21 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.text.style.TextOverflow
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
+import com.nasphoto.tv.ui.common.rememberBackgroundState
 import com.nasphoto.tv.ui.settings.SettingsDialog
 import com.nasphoto.tv.ui.settings.TextEntryOverlay
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
 import com.nasphoto.tv.ui.theme.TvType
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 @Composable
 internal fun FindMediaTab(
     timeline: List<MediaItem>,
+    availableYears: List<Int>,
+    loadedYears: Set<Int>,
+    failedYears: Set<Int>,
+    onPrioritizeYear: (Int?) -> Unit,
     loading: Boolean,
     error: String?,
     contentFocus: PendingFocus,
@@ -65,42 +65,39 @@ internal fun FindMediaTab(
     var chooseYear by remember { mutableStateOf(false) }
     var enterQuery by remember { mutableStateOf(false) }
     var restoreResultFocus by remember { mutableStateOf(false) }
-    val years by produceState<List<Int>>(emptyList(), timeline) {
-        value = withContext(Dispatchers.Default) {
-            timeline.map { it.dateTaken.year }.distinct().sortedDescending()
-        }
+    LaunchedEffect(year) { onPrioritizeYear(year) }
+    // 日期索引到达后即允许选择全部年份，不需要先下载对应的媒体列表。
+    val previewYears by rememberBackgroundState(timeline, availableYears) {
+        if (availableYears.isEmpty()) timeline.map { it.dateTaken.year }.distinct().sortedDescending()
+        else emptyList()
     }
+    val years = availableYears.ifEmpty { previewYears.orEmpty() }
     val filters = FindMediaFilters(year, kind.type, query)
     val input = remember(timeline, filters) { FindMediaInput(timeline, filters) }
-    val matches by produceState<FindMediaResults?>(null, input) {
-        value = withContext(Dispatchers.Default) {
-            val results = input.timeline.filter { item ->
-                ensureActive()
-                input.filters.matches(item)
-            }
-            FindMediaResults(input, results)
+    val matches by rememberBackgroundState(input) {
+        val results = input.timeline.filter { item ->
+            ensureActive()
+            input.filters.matches(item)
         }
+        FindMediaResults(input, results)
     }
     val results = matches?.takeIf { it.input.filters == filters }?.items
     val filtering = matches?.input !== input
-    val failure = error?.takeUnless { loading }
-    val focusedIndex = results?.indexOfFirst { it.id == focusedId }?.coerceAtLeast(0) ?: 0
+    val coverage = searchCoverage(year, availableYears, loadedYears, failedYears, loading, error)
+    val failure = coverage.error
+    val focusedIndex = remember(results, focusedId) {
+        results?.restoreCardIndex(focusedId, 0) { it.id } ?: 0
+    }
     val gridState = rememberLazyGridState(initialFirstVisibleItemIndex = focusedIndex / columns * columns)
-    val requesters = remember { mutableListOf<FocusRequester>() }
     val yearRequester = remember { FocusRequester() }
     val kindRequester = remember { FocusRequester() }
     val queryRequester = remember { FocusRequester() }
     val retryRequester = remember { FocusRequester() }
     val gridFocus = remember { PendingFocus() }
-    val scope = rememberCoroutineScope()
+    val mediaFocus = remember { PendingFocus() }
 
     fun focusResult() {
-        if (results.isNullOrEmpty()) return
-        scope.launch {
-            gridState.scrollToItem(focusedIndex / columns * columns)
-            withFrameMillis { }
-            gridFocus.request(requesterAt(requesters, focusedIndex))
-        }
+        if (!results.isNullOrEmpty()) mediaFocus.requestBlock(BLOCK_CONTENT)
     }
 
     val token = contentFocus.token
@@ -114,8 +111,11 @@ internal fun FindMediaTab(
         }
         contentFocus.consume(token)
     }
-    LaunchedEffect(restoreResultFocus, filtering) {
+    LaunchedEffect(restoreResultFocus, filtering, coverage, results) {
         if (!restoreResultFocus || filtering) return@LaunchedEffect
+        if (coverage.loading && focusedId != null && results?.none { it.id == focusedId } == true) {
+            return@LaunchedEffect
+        }
         restoreResultFocus = false
         if (results.isNullOrEmpty()) gridFocus.request(yearRequester) else focusResult()
     }
@@ -132,8 +132,15 @@ internal fun FindMediaTab(
                 Text(
                     when {
                         filtering || results == null -> "正在筛选…"
-                        loading -> "图库加载中 · 已找到 ${results.size} 项"
-                        failure != null -> "图库未读全 · 已找到 ${results.size} 项"
+                        failure != null -> "未读完 · 已找到 ${results.size} 项"
+                        coverage.loading -> {
+                            val scopeLabel = when {
+                                year != null -> "正在读取 $year 年"
+                                availableYears.isEmpty() -> "图库加载中"
+                                else -> "已读 ${loadedYears.size}/${availableYears.size} 年"
+                            }
+                            "$scopeLabel · 已找到 ${results.size} 项"
+                        }
                         else -> "${results.size} 项"
                     },
                     color = TvColor.TextSecondary,
@@ -165,7 +172,7 @@ internal fun FindMediaTab(
                 items = results,
                 columns = columns,
                 gridState = gridState,
-                requesters = requesters,
+                focusRequest = mediaFocus,
                 focusedIndex = focusedIndex,
                 onFocused = { focusedId = results[it].id },
                 onFirstRowUp = { if (failure == null) queryRequester.requestFocus() else retryRequester.requestFocus() },
@@ -174,8 +181,8 @@ internal fun FindMediaTab(
                     openMedia(item, results, "找照片", onOpenPhoto, onOpenVideo)
                 },
             )
-            filtering || loading -> EmptyState("正在读取照片和视频…", modifier = Modifier.fillMaxSize())
-            failure != null -> EmptyState("已加载的照片和视频中没有匹配结果", modifier = Modifier.fillMaxSize())
+            filtering || coverage.loading -> EmptyState("正在读取照片和视频…", modifier = Modifier.fillMaxSize())
+            failure != null -> EmptyState("读取未完成，请重试", modifier = Modifier.fillMaxSize())
             else -> EmptyState("没有匹配的照片或视频", "可以更换年份、媒体类型或关键词", Modifier.fillMaxSize())
         }
     }
@@ -258,7 +265,25 @@ private class FindMediaInput(val timeline: List<MediaItem>, val filters: FindMed
 
 private data class FindMediaResults(val input: FindMediaInput, val items: List<MediaItem>)
 
-private data class FindMediaFilters(val year: Int?, val kind: MediaType?, val query: String) {
+internal data class SearchCoverage(val loading: Boolean, val error: String?)
+
+/** 判断当前查询范围。某一年已完整时，其他年份仍在读取或失败都不影响它。 */
+internal fun searchCoverage(
+    year: Int?,
+    available: List<Int>,
+    loaded: Set<Int>,
+    failed: Set<Int>,
+    loading: Boolean,
+    error: String?,
+): SearchCoverage {
+    if (year != null && year in loaded) return SearchCoverage(false, null)
+    if (year != null && year in failed) return SearchCoverage(false, "${year} 年未读完")
+    if (loading) return SearchCoverage(true, null)
+    val incomplete = if (year == null) available.any { it !in loaded } else year in available
+    return SearchCoverage(false, error ?: "图库未读完".takeIf { incomplete })
+}
+
+internal data class FindMediaFilters(val year: Int?, val kind: MediaType?, val query: String) {
     private val dateQuery = query.replace('/', '-').takeIf { text -> text.any(Char::isDigit) }
     private val extensionQuery = query.trimStart('.')
 

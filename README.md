@@ -6,9 +6,9 @@ Android TV 客户端（Kotlin + Jetpack Compose，单 Activity、纯 Compose）�
 局域网自动发现、WSS 加密登录、签名 HTTP、AccessToken 串流原片；屏保对标 iPhone StandBy ——
 大号时钟、照片氛围、防烧屏。另有原生 tvOS 版本，见 [apple/README.md](apple/README.md)。
 
-- 当前版本：Android `1.2.16`（versionCode 22） / tvOS 开发版 `1.2.15`（build 21）
+- 当前版本：[Android 1.2.17](https://github.com/SMTM-PH/NasPhotoTV/releases/tag/v1.2.17)（versionCode 23） / tvOS 开发版 `1.2.15`（build 21）
 - 技术栈：Kotlin 2.0.21 / AGP 8.7.3 / Compose BOM 2024.12.01 / Media3 1.5.1 / Coil 2.7.0 / OkHttp 4.12.0
-- 兼容范围：minSdk 24（Android 7.0）、targetSdk 34、compileSdk 35；`java.time` 通过脱糖支持
+- 当前源码提供两个 Android 安装包，主版支持 Android 6.0 起，轻量兼容版最低为 Android 4.0。两者都使用 targetSdk 34、compileSdk 35。
 - 仓库：[github.com/SMTM-PH/NasPhotoTV](https://github.com/SMTM-PH/NasPhotoTV)
 
 ## 开源协议
@@ -19,6 +19,17 @@ Android TV 客户端（Kotlin + Jetpack Compose，单 Activity、纯 Compose）�
 ---
 
 ## 快速开始
+
+### 选择 Android 版本
+
+| 电视系统 | 安装包 | 功能与限制 |
+| --- | --- | --- |
+| Android 6.0 及以上 | [下载主版 APK](https://github.com/SMTM-PH/NasPhotoTV/releases/download/v1.2.17/NasPhotoTV-1.2.17-release.apk) | 保留 Compose 界面、智能分类、屏保、手机传图、相册置顶等完整功能 |
+| Android 4.x、5.x | [下载兼容版 APK](https://github.com/SMTM-PH/NasPhotoTV/releases/download/v1.2.17/NasPhotoTV-1.2.17-Android4-legacy.apk) | 原生控件，手动登录、按年找图、个人和共享相册、看图、当前页放映、系统视频播放。无自动发现、屏保、智能分类、传图和在线更新 |
+
+主版可覆盖安装此前的正式版。兼容版可与主版并存，账号配置不共享。Android 4.x 已检查 API 14 接口和 APK 签名，仍需在目标电视验证运行情况。详见[兼容性验收记录](docs/acceptance.md#android-旧系统兼容验证)和[安装包校验值](https://github.com/SMTM-PH/NasPhotoTV/releases/download/v1.2.17/SHA256SUMS)。
+
+### 主版
 
 ```bash
 # 1. 构建（Windows 用 gradlew.bat）
@@ -35,6 +46,18 @@ adb shell am start -n com.nasphoto.tv/.MainActivity
 
 首次启动会进入连接页：自动扫描局域网里的飞牛 NAS，也可手动填写地址、端口、账号、密码和访问码。
 连接成功后先显示首页，再在后台补齐完整时间线、相册、人物与文件夹数据。
+
+### Android 4 兼容版
+
+```bash
+./gradlew :legacy:assembleDebug
+adb install -r legacy/build/outputs/apk/debug/legacy-debug.apk
+adb shell am start -n com.nasphoto.tv.legacy/.LegacyActivity
+```
+
+输入 NAS 地址、账号、密码及可选访问码。裸主机名或 IP 默认连接 HTTPS 5667，反向代理请填写完整地址。兼容版只记住地址和账号，重启后要重新输入密码。HTTPS 需要系统支持 TLS 1.2 或更高版本，旧固件可能无法握手。客户端不会自动切换为 HTTP。
+
+遥控器上移至菜单即可切换图库、年份、相册和页码。每页请求最多 24 项，打开照片后左右切换，确认开始或暂停本页放映。视频使用电视系统解码器，确认暂停或继续，左右跳转 10 秒。返回键回到原卡。详见[兼容版图库截图](docs/screenshots/qa-20261219/legacy-grid.png)。
 
 ### 外网访问 / 反向代理
 
@@ -72,6 +95,14 @@ https://relay.example.com/nas/        # HTTPS 443 中转 + 子路径 /nas
 | 地点 | 读取飞牛地图聚合数据按区域浏览，附离线城市名索引 |
 
 「找照片」支持按年份、媒体类型筛选，也可搜索文件名、日期和扩展名。
+
+### Android 1.2.17 主版新增体验
+
+- **先看某一年**。进入「图库 → 找照片」，选择年份后优先读取该年，其他年份在后台补齐。正在加载和读取失败都有提示，可以直接重试。
+- **大相册分批读取**。个人和共享相册独立加载。共享读取中断时仍能浏览个人相册。打开大相册后可以先看已加载的部分，页面会标明是否读完。
+- **置顶相册（Android TV）**。进入「相册 → 全部相册」，打开一本相册，在顶部选择「置顶」。下次进入列表时它会排在前面，进入详情可取消。置顶顺序按 NAS 和账号保存在这台电视上，不会改变客厅展示授权。
+
+上述功能的测试进度见[双端验收记录](docs/acceptance.md#开发版验证记录)。
 
 [查看开发预览与新版界面配图](docs/promotion/2026-12-09/推广文案.md)。
 
@@ -162,12 +193,13 @@ https://relay.example.com/nas/        # HTTPS 443 中转 + 子路径 /nas
 | JDK | 17（工程 `sourceCompatibility` / `jvmTarget` = 17） |
 | Gradle | 仓库自带 Wrapper 8.10.2 |
 | Android SDK | compileSdk 35，build-tools 35.0.0；路径写在 `local.properties` 的 `sdk.dir` |
-| 设备 | Android 7.0（API 24）+ 的 Android TV / Google TV / 电视盒子；leanback 与触摸屏均为可选 |
+| 设备 | 主版 Android 6.0（API 23）起，兼容版 Android 4.0（API 14）起。Leanback 与触摸屏均为可选 |
 
 ```bash
 ./gradlew :app:assembleDebug          # Debug APK
 ./gradlew :app:compileDebugKotlin     # 只验证编译
 ./gradlew :app:assembleRelease        # Release（无正式 keystore 时回退 debug 签名）
+./gradlew :legacy:assembleRelease     # 兼容版正式签名构建，需本机签名配置
 ```
 
 产物：`app/build/outputs/apk/debug/app-debug.apk`、`app/build/outputs/apk/release/app-release.apk`。
@@ -271,7 +303,7 @@ emulator -avd tv36 -no-window -no-audio -no-snapshot \
 | 签名 HTTP | `data/fn/FnOsSigner.kt` 等 | 业务请求带 `authx` 签名与递增 reqid |
 | TOFU 证书信任 | `data/fn/FnOsTofu.kt` | 首次证书指纹落盘，变化时提示 |
 | Token 注入 | `data/fn/FnOsTransport.kt` | OkHttp 拦截器统一注入；Coil 图片与 ExoPlayer 共用客户端 |
-| 相册与时间线 | `data/FnOsMediaRepository.kt` | 时间线、相册、共享相册、原片串流 |
+| 相册与时间线 | `data/FnOsMediaRepository.kt`、`FnOsAlbums.kt`、`FnOsGallery.kt` | 个人与共享相册分页、按年加载、原片串流 |
 | 文件夹 / 人物 / 地点 | `FnOsFolders.kt` `FnOsSmartAlbums.kt` `FnOsMapPlaces.kt` | 分层目录、人脸聚类、地图聚合与按区域分页 |
 | 多账号 | `data/SettingsStore.kt` | 同一台 NAS 多账号切换；切号重建仓库、清缓存、重载收藏 |
 | 在线更新 | `data/AppUpdate.kt` | GitHub latest API（可换镜像），手动确认下载与安装 |
@@ -299,6 +331,7 @@ emulator -avd tv36 -no-window -no-audio -no-snapshot \
 | [CONTRACT.md](CONTRACT.md) | 团队协作契约：公共文件、遥控器交互、编译约定 |
 | [DESIGN.md](DESIGN.md) | 设计规范：token、布局、焦点、屏保、动效、可访问性 |
 | [docs/acceptance.md](docs/acceptance.md) | 按页面列出的验收清单 |
+| [docs/roadmap-next.md](docs/roadmap-next.md) | 双端开发计划与发布条件 |
 | [docs/appearance/](docs/appearance/) | 浅色 / 深色外观规范、token 导出与交互视觉稿 |
 | [apple/README.md](apple/README.md) | tvOS 版本构建、签名与分发说明 |
 | [docs/releases/](docs/releases/) | 历史发布说明 |

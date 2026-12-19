@@ -16,6 +16,7 @@ import com.nasphoto.tv.data.model.NasConnection
 import com.nasphoto.tv.data.model.PlaybackSettings
 import com.nasphoto.tv.data.model.ScreensaverSettings
 import com.nasphoto.tv.ui.theme.TvAppearance
+import org.json.JSONArray
 
 /**
  * ================= 全局设置状态（data-engineer 维护） =================
@@ -43,6 +44,7 @@ object SettingsStore {
     // ---------- 默认值 ----------
     private const val DEFAULT_GALLERY_COLUMNS = 4
     private const val GALLERY_COLUMNS_KEY = "gallery_columns"
+    private const val PIN_PREFIX = "pinned_albums/"
     val galleryColumnOptions: IntRange = 2..6
     val defaultScreensaver = ScreensaverSettings()
     val defaultPlayback = PlaybackSettings()
@@ -59,6 +61,37 @@ object SettingsStore {
         private set
 
     private var albumSlideshows by mutableStateOf<Map<String, SlideshowProfile>>(emptyMap())
+
+    // 只保存有序 ID。标题和封面必须由当前可读相册提供，置顶不改变展示授权。
+    private var pinsByOwner by mutableStateOf<Map<String, List<String>>>(emptyMap())
+    val pinnedAlbumIds: List<String>
+        get() = pinsByOwner[nas.localMediaOwnerKey()].orEmpty()
+
+    fun togglePinnedAlbum(albumId: String) {
+        if (albumId.isBlank() || nas.account(nas.activeAccountId) == null) return
+        val ids = pinnedAlbumIds
+        savePins(nas.localMediaOwnerKey(), if (albumId in ids) ids - albumId else listOf(albumId) + ids)
+    }
+
+    /** 只有两个来源均成功时才能判断某本相册已失效。 */
+    internal fun retainReadablePins(albums: List<Album>) {
+        val pins = pinnedAlbumIds
+        if (pins.isEmpty()) return
+        val readable = albums.mapTo(hashSetOf()) { it.id }
+        savePins(nas.localMediaOwnerKey(), pins.filter { it in readable })
+    }
+
+    private fun savePins(owner: String, ids: List<String>) {
+        if (pinsByOwner[owner].orEmpty() == ids) return
+        val key = PIN_PREFIX + owner
+        if (ids.isEmpty()) {
+            pinsByOwner = pinsByOwner - owner
+            prefs()?.edit()?.remove(key)?.apply()
+        } else {
+            pinsByOwner = pinsByOwner + (owner to ids)
+            prefs()?.edit()?.putString(key, JSONArray(ids).toString())?.apply()
+        }
+    }
 
     fun albumSlideshowKey(collectionId: String): String =
         "album_slideshow/${nas.localMediaOwnerKey()}/$collectionId"
@@ -203,6 +236,7 @@ object SettingsStore {
     fun removeAccount(accountId: String): Boolean {
         if (nas.accounts.size <= 1) return false
         if (nas.account(accountId) == null) return false
+        savePins(nas.withActiveAccount(accountId).localMediaOwnerKey(), emptyList())
         nas = nas.withoutAccount(accountId).copy(connected = false)
         nasLatencyMs = null
         // 账号 id 将来可能重用；被删除账号的授权不得转交给新账号。
@@ -410,6 +444,13 @@ object SettingsStore {
     /** 从磁盘恢复；没有存档时保持默认值 */
     fun restore() {
         val p = prefs() ?: return
+        pinsByOwner = p.all.mapNotNull { (key, value) ->
+            if (!key.startsWith(PIN_PREFIX) || value !is String) return@mapNotNull null
+            val items = runCatching { JSONArray(value) }.getOrNull() ?: return@mapNotNull null
+            val ids = (0 until items.length()).mapNotNull { items.opt(it) as? String }
+                .filter(String::isNotBlank).distinct()
+            key.removePrefix(PIN_PREFIX) to ids
+        }.toMap()
         albumSlideshows = p.all.mapNotNull { (key, value) ->
             if (!key.startsWith("album_slideshow/") || value !is String) null
             else SlideshowProfile.decode(value)?.let { key to it }

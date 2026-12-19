@@ -6,7 +6,6 @@
 package com.nasphoto.tv.data.fn
 
 import java.net.URLEncoder
-import java.security.SecureRandom
 
 /**
  * `/p` 业务接口的 `authx` 头。
@@ -25,8 +24,6 @@ internal object FnOsSigner {
     private const val SALT = "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh"
     private const val SECRET = "EAECCF25-80A6-4666-A7C2-A76904A74AB6"
 
-    private val random = SecureRandom()
-
     fun authHeader(
         path: String,
         params: List<Pair<String, String>>,
@@ -37,7 +34,7 @@ internal object FnOsSigner {
     fun authJsonHeader(path: String, body: String): String = authPayloadHeader(path, body)
 
     private fun authPayloadHeader(path: String, payload: String): String {
-        val nonce = (100_000 + random.nextInt(900_000)).toString()
+        val nonce = FnOsCrypto.requestNonce()
         val timestamp = System.currentTimeMillis().toString()
         val sign = FnOsCrypto.md5(
             listOf(SALT, path, nonce, timestamp, FnOsCrypto.md5(payload), SECRET).joinToString("_"),

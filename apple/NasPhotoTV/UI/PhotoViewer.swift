@@ -72,7 +72,7 @@ struct PhotoViewer: View {
             slideshowPlaying = startSlideshow && !items.isEmpty
             showChrome()
         }
-        .onChange(of: index) { _ in
+        .onChange(of: index) {
             resetTransforms()
             if !slideshowPlaying {
                 preparedSlide = nil
@@ -114,17 +114,17 @@ struct PhotoViewer: View {
             }
         }
         .onExitCommand { onClose() }
-        .onChange(of: liveRequest) { req in
+        .onChange(of: liveRequest) { _, req in
             guard req > 0, let item = current, item.isLive, !item.liveUrl.isEmpty else { return }
             liveModel.playOnce(item.liveUrl, transport: transport)
         }
-        .onChange(of: chromeNonce) { token in
+        .onChange(of: chromeNonce) { _, token in
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 if chromeNonce == token, !infoExpanded { chromeVisible = false }
             }
         }
-        .onChange(of: hudNonce) { token in
+        .onChange(of: hudNonce) { _, token in
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if hudNonce == token, !infoExpanded { hudVisible = false }
@@ -422,8 +422,10 @@ struct PhotoViewer: View {
 
     private var filmStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: Tv.Dimen.spaceS) {
-                ForEach(Array(items.enumerated()), id: \.offset) { i, item in
+            // 大相册只创建可见缩略图，避免打开原图时同时解码整本相册。
+            LazyHStack(spacing: Tv.Dimen.spaceS) {
+                ForEach(items.indices, id: \.self) { i in
+                    let item = items[i]
                     Button {
                         index = i
                         infoExpanded = false

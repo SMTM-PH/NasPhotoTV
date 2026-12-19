@@ -16,18 +16,16 @@ android {
 
     defaultConfig {
         applicationId = "com.nasphoto.tv"
-        // Android 7.0（API 24）起支持，覆盖 7.0 / 7.1.x 老电视盒子。
+        // 主版本从 Android 6.0（API 23）起支持。
         // java.time 等 API 26 才有的类由 core library desugaring 提供。
-        minSdk = 24
+        minSdk = 23
         targetSdk = 34
-        versionCode = 22
-        versionName = "1.2.16"
+        versionCode = 23
+        versionName = "1.2.17"
     }
 
     signingConfigs {
-        // 兼容 Android 7.x：AGP 8 在 minSdk >= 24 时默认只签 v2，
-        // 部分国产 7.0/7.1 盒子的 v2 校验实现不完整，显式补上 v1(JAR) 签名。
-        // Android 7.0 是首个支持 v2 的版本，双签不影响新系统。
+        // Android 6.0 安装依赖 v1（JAR）签名，Android 7.0 起可校验 v2。
         getByName("debug") {
             enableV1Signing = true
             enableV2Signing = true
@@ -63,7 +61,7 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-        // 支持 Android 7.x（API 24/25）：java.time 等 API 26 才有的类通过脱糖提供
+        // API 23–25 的 java.time 及 API 23 缺失的 Java 8 集合方法由脱糖提供。
         isCoreLibraryDesugaringEnabled = true
     }
 

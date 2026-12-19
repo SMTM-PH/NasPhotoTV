@@ -14,6 +14,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
 import com.nasphoto.tv.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -115,13 +116,14 @@ internal fun parseRelease(json: String): UpdateInfo? = runCatching {
     )
 }.getOrNull()
 
-/** 按当前安装包的签名挑对应附件：正式签名 → release 包，否则 → debug 包。 */
+/** 主版本只从自身的 APK 中选取更新。Android 4 兼容版有独立包名，不能用于覆盖安装。 */
 internal fun pickAsset(info: UpdateInfo, isReleaseSignature: Boolean): UpdateAsset? {
-    val wantRelease = isReleaseSignature
-    return info.assets.firstOrNull {
+    val candidates = info.assets.filter {
         val name = it.name.lowercase()
-        name.endsWith(".apk") && name.contains("release") == wantRelease
-    } ?: info.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+        name.endsWith(".apk") && "legacy" !in name && "android4" !in name
+    }
+    return candidates.firstOrNull { it.name.contains("release", ignoreCase = true) == isReleaseSignature }
+        ?: candidates.firstOrNull()
 }
 
 /** 读取自身 APK 签名 SHA-256，判断是否与正式 release 证书一致。 */
@@ -170,6 +172,7 @@ object AppUpdateState {
         get() = when {
             checking -> "正在查询最新版本…"
             downloading -> "正在下载更新包 $progress%"
+            error != null && info != null -> error.orEmpty()
             downloaded != null -> "更新包已下载，按确认调起系统安装"
             info != null -> "发现新版本 ${info?.version}，当前 ${BuildConfig.VERSION_NAME}"
             upToDate -> "已是最新版本 ${BuildConfig.VERSION_NAME}"
@@ -217,6 +220,9 @@ object AppUpdateController {
             AppUpdateState.info = null
             AppUpdateState.downloaded = null
             if (isNewerVersion(parsed.version, BuildConfig.VERSION_NAME)) {
+                if (pickAsset(parsed, isReleaseSignature(context)) == null) {
+                    throw IOException("该版本没有适用于当前应用的 APK")
+                }
                 AppUpdateState.info = parsed
             } else {
                 AppUpdateState.upToDate = true
@@ -242,13 +248,13 @@ object AppUpdateController {
     }
 
     private suspend fun download(context: Context, info: UpdateInfo) {
-        val asset = pickAsset(info, isReleaseSignature(context))
-            ?: throw IOException("该版本没有匹配当前签名的 APK")
-        val url = mirroredUrl(SettingsStore.update.mirror, asset.url)
         AppUpdateState.downloading = true
         AppUpdateState.progress = 0
         AppUpdateState.error = null
         try {
+            val asset = pickAsset(info, isReleaseSignature(context))
+                ?: throw IOException("该版本没有适用于当前应用的 APK")
+            val url = mirroredUrl(SettingsStore.update.mirror, asset.url)
             val file = downloadApk(context, asset.name, url) { p -> AppUpdateState.progress = p }
             AppUpdateState.downloaded = file
         } catch (t: Throwable) {
@@ -259,16 +265,25 @@ object AppUpdateController {
     }
 
     /** 调起系统安装界面（用户还需在系统界面上按一次确认）。 */
-    fun install(context: Context, file: File) {
-        runCatching {
+    private suspend fun install(context: Context, file: File) {
+        AppUpdateState.error = null
+        try {
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            context.startActivity(intent)
-        }.onFailure { AppUpdateState.error = "无法调起安装界面：${it.message}" }
+            if (Build.VERSION.SDK_INT == Build.VERSION_CODES.M && intent.resolveActivity(context.packageManager) == null) {
+                withContext(Dispatchers.IO) { requestMarshmallowUpdate(context, file) }
+            } else {
+                context.startActivity(intent)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            AppUpdateState.error = "无法调起安装界面：${error.message}"
+        }
     }
 
     private suspend fun fetchJson(url: String): String = withContext(Dispatchers.IO) {
