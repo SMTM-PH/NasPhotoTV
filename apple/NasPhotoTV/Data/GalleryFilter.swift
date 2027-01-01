@@ -21,6 +21,7 @@ struct GalleryFilter: Equatable {
 
     func apply(to items: [MediaItem], calendar: Calendar = .current) -> [MediaItem] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if term.isEmpty, year == nil, kind == .all { return Task.isCancelled ? [] : items }
         let extensionTerm = term.hasPrefix(".") ? String(term.dropFirst()) : term
         let normalizedDate = term
             .replacingOccurrences(of: "年", with: "-")
@@ -39,13 +40,30 @@ struct GalleryFilter: Equatable {
         dateFormatter.timeZone = calendar.timeZone
         dateFormatter.dateFormat = "yyyy-MM-dd"
 
+        // 完整的年、月、日可直接比较区间。片段查询仍按原有日期子串规则匹配。
+        let interval: DateInterval? = {
+            guard searchesDate, dateParts.first?.count == 4, calendar.identifier == .gregorian else { return nil }
+            let unit: Calendar.Component, suffix: String
+            switch dateParts.count {
+            case 1: (unit, suffix) = (.year, "-01-01")
+            case 2: (unit, suffix) = (.month, "-01")
+            case 3: (unit, suffix) = (.day, "")
+            default: return nil
+            }
+            let firstDay = dateTerm + suffix
+            guard let start = dateFormatter.date(from: firstDay),
+                  dateFormatter.string(from: start) == firstDay else { return nil }
+            return calendar.dateInterval(of: unit, for: start)
+        }()
+
         return items.filter { item in
             guard !Task.isCancelled, kind.includes(item.type) else { return false }
             if let year, item.dateTaken.map({ calendar.component(.year, from: $0) }) != year { return false }
-            return term.isEmpty
+            if term.isEmpty { return true }
+            if let interval, let date = item.dateTaken, date >= interval.start, date < interval.end { return true }
+            return item.ext.caseInsensitiveCompare(extensionTerm) == .orderedSame
                 || item.title.localizedStandardContains(term)
-                || item.ext.caseInsensitiveCompare(extensionTerm) == .orderedSame
-                || (searchesDate && item.dateTaken.map { dateFormatter.string(from: $0).contains(dateTerm) } == true)
+                || (interval == nil && searchesDate && item.dateTaken.map { dateFormatter.string(from: $0).contains(dateTerm) } == true)
         }
     }
 }

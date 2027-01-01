@@ -15,7 +15,12 @@ struct PhotoViewer: View {
     var onClose: () -> Void
 
     private enum Chip: Int, Hashable {
-        case star = 0, play = 1, info = 2, zoom = 3, close = 4
+        case star, play, info, zoom, quality, close
+    }
+
+    private struct QualityRequest: Equatable {
+        let index: Int
+        let quality: PhotoQuality
     }
 
     struct VideoSession: Identifiable {
@@ -30,6 +35,7 @@ struct PhotoViewer: View {
     @StateObject private var liveModel = LiveVideoModel()
 
     @State private var index = 0
+    @State private var initialized = false
     @State private var infoExpanded = false
     @State private var chromeVisible = true
     @State private var hudVisible = true
@@ -38,22 +44,36 @@ struct PhotoViewer: View {
     @State private var panY: CGFloat = 0
     @State private var panoramaOffset: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.nasTransport) private var transport
     @State private var slideshowPlaying = false
+    @State private var pausedLiveSlide = false
+    @State private var failedPhoto: QualityRequest?
+    @State private var transitions = SlideshowTransitions()
+    @State private var currentMotion: SlideshowMotion = .cut
     @State private var preparedSlide: (index: Int, image: UIImage)?
-    @State private var liveRequest = 0
+    @State private var pendingQuality: QualityRequest?
+    @State private var qualityMessage: String?
     @State private var videoRequest: VideoSession?
     @State private var chromeNonce = 0
     @State private var hudNonce = 0
     @FocusState private var focusedChip: Chip?
 
     private var current: MediaItem? { items.indices.contains(index) ? items[index] : nil }
+    private var running: Bool { slideshowPlaying && scenePhase == .active && videoRequest == nil }
+
+    // 首次看图和手动翻页走相同路径。已经预加载的放映画面无需再请求一次。
+    private var photoRequest: QualityRequest? {
+        guard initialized, scenePhase == .active, videoRequest == nil,
+              let item = current, !item.isVideo, preparedSlide?.index != index else { return nil }
+        return QualityRequest(index: index, quality: settings.playback.photoQuality)
+    }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            stage
-            MusicEffect(active: slideshowPlaying)
+            if initialized { stage }
+            MusicEffect(active: running)
 
             if hudVisible || infoExpanded {
                 hud
@@ -66,21 +86,46 @@ struct PhotoViewer: View {
                 chrome
                     .transition(.opacity)
             }
+            if let qualityMessage {
+                Text(qualityMessage)
+                    .font(.system(size: Tv.Font.body))
+                    .foregroundStyle(.white)
+                    .padding(Tv.Dimen.spaceM)
+                    .background(.black.opacity(0.85), in: Capsule())
+            }
         }
         .onAppear {
+            guard !initialized else { return }
             index = min(max(0, initialIndex), max(0, items.count - 1))
+            initialized = true
             slideshowPlaying = startSlideshow && !items.isEmpty
             showChrome()
         }
         .onChange(of: index) {
+            pausedLiveSlide = false
+            failedPhoto = nil
+            pendingQuality = nil
+            qualityMessage = nil
             resetTransforms()
             if !slideshowPlaying {
                 preparedSlide = nil
                 showChrome()
             }
         }
+        .onChange(of: focusedChip) {
+            if focusedChip != nil && chromeVisible && !slideshowPlaying { showChrome() }
+        }
+        .onChange(of: scenePhase) {
+            if scenePhase != .active {
+                pendingQuality = nil
+                liveModel.stop()
+            }
+        }
         .onMoveCommand { direction in
-            slideshowPlaying = false
+            if slideshowPlaying {
+                pausedLiveSlide = current?.isLive == true
+                slideshowPlaying = false
+            }
             switch direction {
             case .left: moveHorizontal(-1)
             case .right: moveHorizontal(1)
@@ -102,22 +147,8 @@ struct PhotoViewer: View {
             }
             showChrome()
         }
-        .onPlayPauseCommand {
-            guard let item = current else { return }
-            if item.isVideo {
-                openVideo()
-            } else if item.isLive && !item.liveUrl.isEmpty {
-                liveRequest += 1
-                showChrome()
-            } else {
-                toggleSlideshow()
-            }
-        }
+        .onPlayPauseCommand(perform: playOrPause)
         .onExitCommand { onClose() }
-        .onChange(of: liveRequest) { _, req in
-            guard req > 0, let item = current, item.isLive, !item.liveUrl.isEmpty else { return }
-            liveModel.playOnce(item.liveUrl, transport: transport)
-        }
         .onChange(of: chromeNonce) { _, token in
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -130,8 +161,26 @@ struct PhotoViewer: View {
                 if hudNonce == token, !infoExpanded { hudVisible = false }
             }
         }
-        .task(id: slideshowPlaying) {
-            guard slideshowPlaying else { return }
+        .task(id: photoRequest) { [request = photoRequest] in
+            guard let request, request == photoRequest, let item = current else { return }
+            failedPhoto = nil
+            let loaded = await loadPhoto(item, quality: request.quality)
+            guard !Task.isCancelled, photoRequest == request else { return }
+            guard let loaded else { failedPhoto = request; return }
+            preparedSlide = (request.index, loaded.image)
+            if loaded.usedPreview { qualityMessage = "原图暂时不可用，当前显示缩略图" }
+        }
+        .task(id: pendingQuality) {
+            guard let pendingQuality else { return }
+            await applyQuality(pendingQuality)
+        }
+        .task(id: qualityMessage) {
+            guard qualityMessage != nil else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            qualityMessage = nil
+        }
+        .task(id: running) {
+            guard running else { return }
             await playSlideshow()
         }
         .fullScreenCover(item: $videoRequest) { session in
@@ -171,11 +220,7 @@ struct PhotoViewer: View {
 
     private var slideshowTransition: AnyTransition {
         guard slideshowPlaying, !reduceMotion else { return .identity }
-        switch settings.playback.photoMotion {
-        case .dissolve: return .opacity
-        case .slide: return .asymmetric(insertion: .move(edge: .trailing), removal: .move(edge: .leading))
-        case .cut: return .identity
-        }
+        return currentMotion.transition
     }
 
     private func photoStage(_ item: MediaItem, geo: GeometryProxy) -> some View {
@@ -184,7 +229,7 @@ struct PhotoViewer: View {
             if panoramic && !zoomed {
                 panoramaImage(item, geo: geo)
             } else {
-                photoImage(item, contentMode: .fit)
+                photoImage(contentMode: .fit)
                     .ignoresSafeArea()
                     .scaleEffect(zoomed ? 2 : 1)
                     .offset(x: panX * geo.size.width, y: panY * geo.size.height)
@@ -218,19 +263,23 @@ struct PhotoViewer: View {
         let aspect = item.pixelSize.map { CGFloat($0.0) / CGFloat($0.1) } ?? 2
         let imageWidth = geo.size.height * aspect
         let travel = max(0, imageWidth - geo.size.width)
-        return photoImage(item, contentMode: .fill)
+        return photoImage(contentMode: .fill)
             .frame(width: imageWidth, height: geo.size.height)
             .offset(x: -travel * panoramaOffset)
     }
 
     @ViewBuilder
-    private func photoImage(_ item: MediaItem, contentMode: ContentMode) -> some View {
+    private func photoImage(contentMode: ContentMode) -> some View {
         if let preparedSlide, preparedSlide.index == index {
             Image(uiImage: preparedSlide.image)
                 .resizable()
                 .aspectRatio(contentMode: contentMode)
+        } else if failedPhoto?.index == index {
+            Text("照片暂时无法读取，可按 ↓ 切换画质或左右翻页")
+                .font(.system(size: Tv.Font.body))
+                .foregroundStyle(Tv.Color.textSecondary)
         } else {
-            RemoteImage(url: item.url, contentMode: contentMode)
+            ProgressView().tint(Tv.Color.accent)
         }
     }
 
@@ -369,17 +418,15 @@ struct PhotoViewer: View {
                     chip(.star, system: starred ? "star.fill" : "star", title: starred ? "已收藏" : "收藏") {
                         if let item = current { favorites.toggle(item.id) }
                     }
-                    chip(.play, system: itemIcon, title: itemPlayTitle) {
-                        guard let item = current else { return }
-                        if item.isVideo { openVideo() }
-                        else if item.isLive { liveRequest += 1 }
-                        else { toggleSlideshow() }
-                    }
+                    chip(.play, system: itemIcon, title: itemPlayTitle, action: playOrPause)
                     chip(.info, system: "info.circle", title: "信息") {
                         infoExpanded.toggle(); showChrome()
                     }
                     chip(.zoom, system: "arrow.up.left.and.arrow.down.right", title: zoomed ? "适应屏幕" : "放大") {
                         zoomed.toggle(); resetPan(); showChrome()
+                    }
+                    if current?.type == .photo {
+                        chip(.quality, system: "photo", title: qualityTitle) { changeQuality() }
                     }
                     chip(.close, system: "xmark", title: "关闭") { onClose() }
                 }
@@ -418,6 +465,7 @@ struct PhotoViewer: View {
         .focused($focusedChip, equals: tag)
         .scaleEffect(focusedChip == tag ? Tv.Dimen.focusScale : 1)
         .overlay(Capsule().strokeBorder(focusedChip == tag ? .white : .clear, lineWidth: 3))
+        .shadow(color: focusedChip == tag ? Tv.Color.focusGlow : .clear, radius: Tv.Dimen.spaceM)
     }
 
     private var filmStrip: some View {
@@ -427,6 +475,7 @@ struct PhotoViewer: View {
                 ForEach(items.indices, id: \.self) { i in
                     let item = items[i]
                     Button {
+                        slideshowPlaying = false
                         index = i
                         infoExpanded = false
                     } label: {
@@ -471,20 +520,81 @@ struct PhotoViewer: View {
         return item.starred || favorites.isFavorite(item.id)
     }
 
-    private var itemIcon: String {
-        guard let item = current else { return "play.fill" }
-        if item.isVideo { return "play.fill" }
-        return slideshowPlaying ? "pause.fill" : "play.fill"
-    }
+    private var itemIcon: String { slideshowPlaying ? "pause.fill" : "play.fill" }
 
     private var itemPlayTitle: String {
+        if slideshowPlaying { return "暂停" }
+        if pausedLiveSlide { return "继续放映" }
         guard let item = current else { return "播放照片" }
         if item.isVideo { return "播放视频" }
-        if item.isLive { return "播放实况" }
-        return slideshowPlaying ? "暂停" : "播放照片"
+        return item.isLive && !item.liveUrl.isEmpty ? "播放实况" : "播放照片"
     }
 
     // MARK: - 动作
+
+    /// 方向键之外的播放键和工具栏共用同一动作。放映切到实况照片时仍能暂停、继续。
+    private func playOrPause() {
+        guard let item = current else { return }
+        if slideshowPlaying || pausedLiveSlide {
+            pausedLiveSlide = slideshowPlaying && item.isLive
+            toggleSlideshow()
+        } else if item.isVideo {
+            openVideo()
+        } else if item.isLive && !item.liveUrl.isEmpty {
+            liveModel.playOnce(item.liveUrl, transport: transport)
+            showChrome()
+        } else {
+            toggleSlideshow()
+        }
+    }
+
+    /// 缩略图模式不请求原图。只有打开照片、翻页或放映时允许临时降级，不改偏好。
+    private func loadPhoto(_ item: MediaItem, quality: PhotoQuality) async -> (image: UIImage, usedPreview: Bool)? {
+        if let image = await MediaImageLoader.image(at: quality.url(for: item), transport: transport) {
+            return (image, false)
+        }
+        guard !Task.isCancelled, quality == .original, item.thumbnailUrl != item.url,
+              let preview = await MediaImageLoader.image(at: item.thumbnailUrl, transport: transport) else { return nil }
+        return (preview, true)
+    }
+
+    private var qualityTitle: String {
+        if let pendingQuality { return "读取\(pendingQuality.quality.title)中" }
+        return "画质 · \(settings.playback.photoQuality.title)"
+    }
+
+    private func changeQuality() {
+        guard let item = current, item.type == .photo else { return }
+        slideshowPlaying = false
+        qualityMessage = nil
+        showChrome()
+        if pendingQuality != nil {
+            pendingQuality = nil
+            return
+        }
+        let next = settings.playback.photoQuality.next
+        if item.url == item.thumbnailUrl {
+            settings.playback.photoQuality = next
+            qualityMessage = "这张照片只有一种画质，后续优先使用\(next.title)"
+            return
+        }
+        pendingQuality = QualityRequest(index: index, quality: next)
+    }
+
+    /// 新图解码成功后再替换画面和偏好。翻页或取消后不能把旧请求的结果贴到下一张。
+    private func applyQuality(_ request: QualityRequest) async {
+        guard let item = current, request.index == index else { return }
+        let image = await MediaImageLoader.image(at: request.quality.url(for: item), transport: transport)
+        guard !Task.isCancelled, index == request.index, pendingQuality == request else { return }
+        pendingQuality = nil
+        if let image {
+            preparedSlide = (index, image)
+            settings.playback.photoQuality = request.quality
+        } else {
+            qualityMessage = "暂时无法读取\(request.quality.title)，已保留当前画质"
+        }
+        showChrome()
+    }
 
     private func moveHorizontal(_ delta: Int) {
         guard let item = current else { return }
@@ -528,6 +638,8 @@ struct PhotoViewer: View {
 
     private func toggleSlideshow() {
         guard items.contains(where: { !$0.isVideo }) else { return }
+        pendingQuality = nil
+        qualityMessage = nil
         slideshowPlaying.toggle()
         chromeVisible = true
         showChrome()
@@ -537,21 +649,18 @@ struct PhotoViewer: View {
         let photos = items.indices.filter { !items[$0].isVideo }
         guard !photos.isEmpty else { return }
         var candidate = photos.firstIndex { $0 > index } ?? photos.startIndex
-        while !Task.isCancelled, slideshowPlaying {
+        while !Task.isCancelled, running {
             let target = photos[candidate]
             if photos.count == 1, target == index { return }
             let item = items[target]
             async let interval: Void = Task.sleep(for: .seconds(settings.playback.photoIntervalSec))
-            var decoded = await MediaImageLoader.image(at: item.url, transport: transport)
-            if decoded == nil, item.thumbnailUrl != item.url {
-                decoded = await MediaImageLoader.image(at: item.thumbnailUrl, transport: transport)
-            }
-            guard (try? await interval) != nil, !Task.isCancelled, slideshowPlaying else { return }
-            if let decoded {
-                let animation: Animation? = reduceMotion || settings.playback.photoMotion == .cut
-                    ? nil : .easeInOut(duration: 0.45)
-                withAnimation(animation) {
-                    preparedSlide = (target, decoded)
+            let decoded = await loadPhoto(item, quality: settings.playback.photoQuality)
+            guard (try? await interval) != nil, !Task.isCancelled, running else { return }
+            if let decoded, target != index {
+                let next = reduceMotion ? SlideshowMotion.cut : transitions.next(for: settings.playback.photoMotion)
+                withAnimation(next.animation) {
+                    currentMotion = next
+                    preparedSlide = (target, decoded.image)
                     index = target
                 }
             }
@@ -561,6 +670,8 @@ struct PhotoViewer: View {
 
     private func openVideo() {
         guard let current else { return }
+        slideshowPlaying = false
+        pendingQuality = nil
         let videos = items.filter(\.isVideo)
         guard let start = videos.firstIndex(where: { $0.id == current.id }) else { return }
         videoRequest = VideoSession(items: videos, index: start, title: contextTitle)

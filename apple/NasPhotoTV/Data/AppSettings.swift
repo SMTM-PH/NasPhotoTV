@@ -20,25 +20,6 @@ enum SaverDisplay: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-enum SlideshowMotion: String, CaseIterable, Codable {
-    case dissolve, slide, cut
-    var title: String {
-        switch self {
-        case .dissolve: return "叠化"
-        case .slide: return "滑动"
-        case .cut: return "直接切换"
-        }
-    }
-
-    var next: Self {
-        switch self {
-        case .dissolve: return .slide
-        case .slide: return .cut
-        case .cut: return .dissolve
-        }
-    }
-}
-
 /// 屏保配置（对齐 Android `ScreensaverSettings` 的常用子集 + 时钟样式）。
 struct ScreensaverSettings: Equatable, Codable {
     var enabled: Bool = false
@@ -56,6 +37,8 @@ struct ScreensaverSettings: Equatable, Codable {
     var kenBurns: Bool = true
     /// 幻灯片/屏保背景音乐开关
     var musicEnabled: Bool = true
+    /// 沿用已有上传偏好，未上传时默认静音。
+    var musicTrack: SlideshowTrack = .latest
     /// 背景音乐音量 0...1
     var musicVolume: Double = 0.7
     /// 时钟样式：cinema / flip / thin / minimal / dateFocus
@@ -73,6 +56,7 @@ struct ScreensaverSettings: Equatable, Codable {
         nightDim = try c.decodeIfPresent(Bool.self, forKey: .nightDim) ?? true
         kenBurns = try c.decodeIfPresent(Bool.self, forKey: .kenBurns) ?? true
         musicEnabled = try c.decodeIfPresent(Bool.self, forKey: .musicEnabled) ?? true
+        musicTrack = try c.decodeIfPresent(SlideshowTrack.self, forKey: .musicTrack) ?? .latest
         musicVolume = try c.decodeIfPresent(Double.self, forKey: .musicVolume) ?? 0.7
         clockStyle = try c.decodeIfPresent(String.self, forKey: .clockStyle) ?? "cinema"
     }
@@ -117,6 +101,7 @@ struct PlaybackSettings: Equatable, Codable {
     var videoFit: VideoFit = .automatic
     var rotation: VideoRotation = .upright
     var photoMotion: SlideshowMotion = .dissolve
+    var photoQuality: PhotoQuality = .original
     var photoIntervalSec: Int = 5
 
     init() {}
@@ -128,6 +113,7 @@ struct PlaybackSettings: Equatable, Codable {
         videoFit = try values.decodeIfPresent(VideoFit.self, forKey: .videoFit) ?? .automatic
         rotation = try values.decodeIfPresent(VideoRotation.self, forKey: .rotation) ?? .upright
         photoMotion = try values.decodeIfPresent(SlideshowMotion.self, forKey: .photoMotion) ?? .dissolve
+        photoQuality = try values.decodeIfPresent(PhotoQuality.self, forKey: .photoQuality) ?? .original
         photoIntervalSec = max(3, try values.decodeIfPresent(Int.self, forKey: .photoIntervalSec) ?? 5)
     }
 }

@@ -7,13 +7,37 @@ package com.nasphoto.tv.data
 
 import com.nasphoto.tv.data.model.NasAccount
 import com.nasphoto.tv.data.model.NasConnection
+import com.nasphoto.tv.data.model.ScreensaverSettings
 import com.nasphoto.tv.data.model.ScreensaverSettings.SlideshowTransition
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class SlideshowProfileTest {
+    @Test
+    fun builtInMusicSurvivesProfileStorageWithoutReadingUploads() {
+        assertEquals(2, SlideshowMusic.builtIns.distinctBy { it.key }.size)
+        for (track in SlideshowMusic.builtIns) {
+            val profile = SlideshowProfile.from(ScreensaverSettings(musicTrackName = track.key))
+            val restored = requireNotNull(SlideshowProfile.decode(profile.encode()))
+            assertEquals(track, SlideshowMusic.selected(restored.trackName) { error("无需读取手机上传目录") })
+            assertNotEquals(track.key, SlideshowMusic.sanitizeName(track.key))
+        }
+    }
+
+    @Test
+    fun noImplicitMusicAndNoFallbackWhenNamedUploadDisappears() {
+        val uploads = listOf(File("最新.mp3"), File("旧曲.wav"))
+        val default = SlideshowProfile.from(ScreensaverSettings())
+        assertNull(SlideshowMusic.selected(default.trackName) { emptyList() })
+        assertEquals("最新.mp3", SlideshowMusic.selected(null) { uploads }?.title)
+        assertEquals("旧曲.wav", SlideshowMusic.selected("旧曲.wav") { uploads }?.title)
+        assertNull(SlideshowMusic.selected("已删除.mp3") { uploads })
+        assertNull(SlideshowMusic.selected("builtin:unknown") { uploads })
+    }
+
     @Test
     fun restoresNamedTrackAndMuteAfterSerialization() {
         val profile = SlideshowProfile(15, SlideshowTransition.CUT, false, "旅行 · 现场.wav", SlideshowProfile.Frame.WHITE)
@@ -46,5 +70,9 @@ class SlideshowProfileTest {
         assertNotEquals(owner, nas.withAccount(account.copy(username = "another")).localMediaOwnerKey())
         assertNotEquals(owner, nas.copy(host = "other.test").localMediaOwnerKey())
         assertNotEquals(owner, nas.copy(basePath = "/other").localMediaOwnerKey())
+        val upper = nas.copy(basePath = "/Family")
+        val lower = nas.copy(basePath = "/family")
+        assertNotEquals(upper.localMediaOwnerKey(), lower.localMediaOwnerKey())
+        assertNotEquals(upper.mediaIdentityKey(), lower.mediaIdentityKey())
     }
 }

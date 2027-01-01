@@ -52,12 +52,7 @@ import com.nasphoto.tv.ui.theme.TvType
 
 /** 换账号时缓存可能还未清空：设置列表也必须核对归属，不能显示上个账号的相册。 */
 internal fun currentDisplayAlbums(store: SettingsStore): List<Album> {
-    val accountId = store.nas.activeAccountId
-    if (accountId.isBlank() || store.nas.account(accountId) == null || MediaCache.ownerAccountId != accountId ||
-        MediaCache.ownerIdentityKey != store.nas.mediaIdentityKey()) {
-        return emptyList()
-    }
-    return MediaCache.albums.filter { it.id.isNotBlank() }.distinctBy { it.id }
+    return store.currentMediaCache()?.albums.orEmpty().filter { it.id.isNotBlank() }.distinctBy { it.id }
 }
 
 internal fun displayAlbumSelectionCount(store: SettingsStore): Int =

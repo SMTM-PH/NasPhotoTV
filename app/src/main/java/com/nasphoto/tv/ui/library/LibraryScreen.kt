@@ -77,6 +77,9 @@ import com.nasphoto.tv.ui.common.MediaImage
 import com.nasphoto.tv.ui.common.rememberBackgroundState
 import com.nasphoto.tv.data.SettingsStore
 import com.nasphoto.tv.data.FavoritesStore
+import com.nasphoto.tv.data.HomeLayoutStore
+import com.nasphoto.tv.data.HomeSection
+import com.nasphoto.tv.data.localMediaOwnerKey
 import com.nasphoto.tv.data.model.Album
 import com.nasphoto.tv.data.model.AlbumType
 import com.nasphoto.tv.data.model.MediaItem
@@ -144,9 +147,14 @@ fun LibraryScreen(
     var returnFromShortcut by rememberSaveable { mutableStateOf<LibraryShortcut?>(null) }
     var restoreScreensaverFocus by remember { mutableStateOf(false) }
     var showCollectionWaterfall by rememberSaveable { mutableStateOf(false) }
-    var showFamilyReview by rememberSaveable { mutableStateOf(false) }
-    var featuredMediaId by rememberSaveable { mutableStateOf<String?>(null) }
-    var smartCollectionId by rememberSaveable { mutableStateOf<String?>(null) }
+    val nas = SettingsStore.nas
+    val homeOwner = remember(nas) { nas.localMediaOwnerKey() }
+    val homeStore = remember(homeOwner) { HomeLayoutStore(homeOwner) }
+    var homeLayout by remember(homeStore) { mutableStateOf(homeStore.read()) }
+    var editingHome by remember(homeOwner) { mutableStateOf(false) }
+    var homeSection by rememberSaveable(homeOwner) { mutableStateOf(homeLayout.sections.first()) }
+    var homeSelections by rememberSaveable(homeOwner) { mutableStateOf(emptyMap<HomeSection, String>()) }
+    var openedYear by rememberSaveable { mutableStateOf<Int?>(null) }
     var smartPlayRequest by remember { mutableStateOf<HomeCollection?>(null) }
     var homeFocusZone by rememberSaveable { mutableStateOf(HomeFocusZone.STRIP) }
     var homeHasFocus by remember { mutableStateOf(false) }
@@ -188,7 +196,8 @@ fun LibraryScreen(
     val typeLoading = state.timelineLoading || typeData?.source != allItems
     val mediaTypes = typeData?.groups.orEmpty()
     val openedMediaType = mediaTypes.firstOrNull { it.album.id == openedMediaTypeId }
-    val trackReviewDate = selectedTab == LibraryTab.ALL
+    val onHome = selectedTab == LibraryTab.ALL
+    val trackReviewDate = onHome && HomeSection.MEMORIES in homeLayout.visible
     var reviewDate by remember { mutableStateOf(LocalDate.now()) }
     LaunchedEffect(trackReviewDate) {
         if (!trackReviewDate) return@LaunchedEffect
@@ -205,16 +214,15 @@ fun LibraryScreen(
         }
     }
     val familyCollections = familyData.orEmpty()
-    val hasFamilyCollections = familyCollections.isNotEmpty()
-    var previouslyHadFamilyCollections by remember { mutableStateOf(hasFamilyCollections) }
-    val featuredIndex = familyCollections.indexOfFirst { it.id == featuredMediaId }.coerceAtLeast(0)
-    val smartCollections = remember(state.smartAlbums) { smartHomeCollections(state) }
-    val smartIndex = smartCollections.indexOfFirst { it.id == smartCollectionId }.coerceAtLeast(0)
-    val homeCollections = if (showFamilyReview) familyCollections else smartCollections
-    val homeIndex = if (showFamilyReview) featuredIndex else smartIndex
-    val featuredItem = homeCollections.getOrNull(homeIndex)?.cover
-    val hasHomeCollections = homeCollections.isNotEmpty()
-    var previouslyHadHomeCollections by remember { mutableStateOf(hasHomeCollections) }
+    val homeSections = homeLayout.menuSections(
+        showMemories = homeSection == HomeSection.MEMORIES || familyCollections.isNotEmpty() || state.timelineError != null,
+    )
+    val showingYears = onHome && homeSection == HomeSection.YEARS
+    val yearData by key(homeOwner) {
+        val source = state.recent.takeIf { showingYears }
+        rememberBackgroundState(source) { source?.let(::yearHomeCollections) }
+    }
+    val yearCollection = openedYear?.let { year -> yearData?.find { it.sourceId == year.toString() } }
     val favorites = remember(selectedTab, state.recent, state.albums, state.mediaByAlbum, FavoritesStore.ids) {
         if (selectedTab == LibraryTab.SMART) favoriteItems(state) else emptyList()
     }
@@ -225,7 +233,7 @@ fun LibraryScreen(
     }
     val openedPerson = openedPersonId?.let { id -> state.people.firstOrNull { it.id == id } }
     val openedSmartAlbum = openedSmartAlbumId?.let { id -> state.smartAlbums.firstOrNull { it.id == id } }
-    val showingPlaces = selectedTab == LibraryTab.PLACES
+    val showingPlaces = selectedTab == LibraryTab.PLACES || onHome && homeSection == HomeSection.PLACES
     var mapIndex by remember { mutableStateOf<MapPlaces>(MapPlaces.Loading) }
     LaunchedEffect(showingPlaces, state.isOnline, placeRevision) {
         if (!showingPlaces) return@LaunchedEffect
@@ -251,9 +259,30 @@ fun LibraryScreen(
         mapPlaces.isEmpty() && (state.timelineLoading || localPlaces == null)
     val openedPlace = openedPlaceId?.let { id -> placeCards.firstOrNull { it.id == id } }
 
+    val homeCollections = when {
+        !onHome -> emptyList()
+        homeSection == HomeSection.SMART -> remember(state.smartAlbums) { smartHomeCollections(state) }
+        homeSection == HomeSection.PEOPLE -> remember(state.people) { peopleHomeCollections(state.people) }
+        homeSection == HomeSection.PLACES -> remember(placeCards) { placeHomeCollections(placeCards) }
+        homeSection == HomeSection.YEARS -> yearData.orEmpty()
+        else -> familyCollections
+    }
+    val selectedHomeId = homeSelections[homeSection]
+    val homeIndex = remember(homeCollections, selectedHomeId) {
+        homeCollections.indexOfFirst { it.id == selectedHomeId }.coerceAtLeast(0)
+    }
+    fun selectHomeCard(card: HomeCollection) {
+        if (selectedHomeId != card.id) homeSelections = homeSelections + (homeSection to card.id)
+    }
+    val featuredItem = homeCollections.getOrNull(homeIndex)?.cover
+    val hasHomeCollections = homeCollections.isNotEmpty()
+    var previouslyHadHomeCollections by remember { mutableStateOf(hasHomeCollections) }
+
     // ---- 顶栏焦点 ----
     val tabRequesters = remember { TOP_LEVEL_TABS.map { FocusRequester() } }
     val homeRequester = remember { FocusRequester() }
+    val homeRequesters = remember { HomeSection.entries.associateWith { FocusRequester() } }
+    val customizeRequester = remember { FocusRequester() }
     val screensaverRequester = remember { FocusRequester() }
     val settingsRequester = remember { FocusRequester() }
     val phonePhotosRequester = remember { FocusRequester() }
@@ -268,8 +297,14 @@ fun LibraryScreen(
     val topFocus = remember { PendingFocus() }   // 顶栏精确落点
     val sectionFocus = remember { PendingFocus() }
     val contentFocus = remember { PendingFocus() } // 主内容精确落点
-    LaunchedEffect(selectedTab) {
-        if (selectedTab != LibraryTab.FIND) onPrioritizeYear(null)
+    LaunchedEffect(selectedTab, openedYear) {
+        if (selectedTab != LibraryTab.FIND) onPrioritizeYear(openedYear)
+    }
+    LaunchedEffect(openedYear, yearCollection, yearData == null, state.timelineLoading) {
+        if (openedYear != null && yearData != null && yearCollection == null && !state.timelineLoading) {
+            openedYear = null
+            contentFocus.requestBlock(BLOCK_CONTENT)
+        }
     }
     // 刷新后已不可读的相册不可保留详情，也不能在后续翻页时意外重新打开。
     LaunchedEffect(openedAlbumId, openedAlbum, state.albumsLoaded) {
@@ -279,17 +314,9 @@ fun LibraryScreen(
             else contentFocus.requestBlock(BLOCK_CONTENT)
         }
     }
-    LaunchedEffect(hasFamilyCollections) {
-        if (previouslyHadFamilyCollections && !hasFamilyCollections && selectedTab == LibraryTab.ALL &&
-            !showFamilyReview && !showCollectionWaterfall && homeHasFocus && homeFocusZone == HomeFocusZone.ALBUMS
-        ) {
-            contentFocus.requestBlock(BLOCK_CONTENT)
-        }
-        previouslyHadFamilyCollections = hasFamilyCollections
-    }
     LaunchedEffect(hasHomeCollections) {
         if (previouslyHadHomeCollections != hasHomeCollections && selectedTab == LibraryTab.ALL &&
-            homeHasFocus && !showCollectionWaterfall
+            homeHasFocus && !showCollectionWaterfall && !editingHome
         ) {
             contentFocus.requestBlock(BLOCK_CONTENT)
         }
@@ -301,14 +328,15 @@ fun LibraryScreen(
         if (requester != null) sectionFocus.request(requester) else topFocus.request(topRequester(selectedTab))
     }
     fun focusBelowMenu() {
-        val requester = sectionRequesters[selectedTab]
+        val requester = if (onHome && !showCollectionWaterfall) homeRequesters[homeSection] else sectionRequesters[selectedTab]
         if (requester != null) sectionFocus.request(requester) else contentFocus.requestBlock(BLOCK_CONTENT)
     }
     fun selectTab(tab: LibraryTab) {
         homeHasFocus = false
         selectedTab = tab
         showCollectionWaterfall = false
-        showFamilyReview = false
+        homeSection = homeLayout.sections.first()
+        openedYear = null
         smartPlayRequest = null
         if (tab in GALLERY_TABS) gallerySection = tab
         if (tab in ALBUM_TABS) albumSection = tab
@@ -329,14 +357,29 @@ fun LibraryScreen(
         showCollectionWaterfall = false
         contentFocus.requestBlock(BLOCK_CONTENT)
     }
-    fun closeFamilyReview() {
-        showFamilyReview = false
-        homeFocusZone = HomeFocusZone.ALBUMS
-        contentFocus.requestBlock(BLOCK_CONTENT)
+    fun selectHomeSection(section: HomeSection) {
+        homeHasFocus = false
+        if (homeSection != section) {
+            smartPlayRequest = null
+            homeSection = section
+            homeFocusZone = HomeFocusZone.STRIP
+        }
+    }
+    fun openHomeCard(collection: HomeCollection) {
+        smartPlayRequest = null
+        when (homeSection) {
+            HomeSection.SMART -> openedSmartAlbumId = collection.sourceId
+            HomeSection.PEOPLE -> openedPersonId = collection.sourceId
+            HomeSection.PLACES -> openedPlaceId = collection.sourceId
+            HomeSection.YEARS -> openedYear = collection.sourceId.toInt()
+            HomeSection.MEMORIES -> onOpenCollectionViewer(
+                ViewerRequest(collection.items, 0, collection.title, startSlideshow = true),
+            )
+        }
     }
     LaunchedEffect(smartPlayRequest) {
         val collection = smartPlayRequest ?: return@LaunchedEffect
-        val id = collection.smartAlbumId ?: return@LaunchedEffect
+        val id = collection.sourceId
         val items = onLoadSmartAlbumMedia(id)
         if (smartPlayRequest != collection) return@LaunchedEffect
         smartPlayRequest = null
@@ -357,7 +400,8 @@ fun LibraryScreen(
         val shortcut = returnFromShortcut
         returnFromShortcut = null
         val hasContent = when (selectedTab) {
-            LibraryTab.ALL, LibraryTab.FIND -> true
+            LibraryTab.ALL -> hasHomeCollections || homeSection != HomeSection.SMART || state.smartAlbumsError != null
+            LibraryTab.FIND -> true
             LibraryTab.CHRONO -> allItems.isNotEmpty()
             LibraryTab.RECENT -> state.recent.isNotEmpty()
             LibraryTab.ALBUMS -> state.albums.any { !it.isSmart }
@@ -373,7 +417,7 @@ fun LibraryScreen(
             shortcut == LibraryShortcut.PHONE_PHOTOS -> topFocus.request(phonePhotosRequester)
             shortcut == LibraryShortcut.ART_ALBUM -> topFocus.request(artAlbumRequester)
             openedAlbumId != null || openedMediaTypeId != null || openedPersonId != null ||
-                openedSmartAlbumId != null || openedPlaceId != null -> Unit
+                openedSmartAlbumId != null || openedPlaceId != null || openedYear != null -> Unit
             hasContent -> contentFocus.requestBlock(BLOCK_CONTENT)
             else -> topFocus.request(topRequester(activeModule))
         }
@@ -397,8 +441,10 @@ fun LibraryScreen(
     BackHandler(enabled = selectedTab == LibraryTab.ALL && showCollectionWaterfall && openedSmartAlbumId == null) {
         closeCollectionWaterfall()
     }
-    BackHandler(enabled = selectedTab == LibraryTab.ALL && showFamilyReview) {
-        closeFamilyReview()
+    BackHandler(enabled = onHome && homeSection != homeLayout.sections.first() && !showCollectionWaterfall &&
+        openedSmartAlbumId == null && openedPersonId == null && openedPlaceId == null && openedYear == null) {
+        selectHomeSection(homeLayout.sections.first())
+        sectionFocus.request(homeRequesters[homeSection])
     }
     BackHandler(enabled = smartPlayRequest != null) {
         smartPlayRequest = null
@@ -441,16 +487,35 @@ fun LibraryScreen(
         }
     }
 
+    if (editingHome) {
+        HomeLayoutEditor(
+            layout = homeLayout,
+            onSave = { next ->
+                homeStore.save(next)
+                homeLayout = next
+                selectHomeSection(next.sections.first())
+                editingHome = false
+                sectionFocus.request(homeRequesters[homeSection])
+            },
+            onCancel = {
+                editingHome = false
+                sectionFocus.request(customizeRequester)
+            },
+        )
+        return
+    }
+
     // 进入相册/人物/智能分类详情时切换成沉浸式全屏：去掉顶栏与底部提示，
     // 用封面铺满整屏做背景（窗口本身已全屏，见 MainActivity），
     // 让大屏真正用来展示照片，而不是被控件挤成一小块网格。
     val detailOpen = openedAlbum != null || openedMediaType != null ||
-        openedPerson != null || openedSmartAlbum != null || openedPlace != null
+        openedPerson != null || openedSmartAlbum != null || openedPlace != null || yearCollection != null
     val detailCover = when {
         openedAlbum != null -> openedAlbum?.coverUrl.orEmpty()
         openedMediaType != null -> openedMediaType.album.coverUrl
         openedSmartAlbum != null -> openedSmartAlbum?.coverUrl.orEmpty()
         openedPlace != null -> openedPlace.coverUrl
+        yearCollection != null -> yearCollection.cover.thumbnailUrl
         openedPerson != null -> openedPerson?.coverUrl.orEmpty()
         else -> ""
     }
@@ -510,16 +575,35 @@ fun LibraryScreen(
             }
         }
 
-        if (sections.isNotEmpty() && !detailOpen) {
+        if (onHome && !detailOpen && !showCollectionWaterfall) {
+            LibrarySectionBar(
+                sections = homeSections,
+                selectedTab = homeSection,
+                label = { it.label },
+                requesters = homeSections.map(homeRequesters::getValue),
+                actionLabel = "自定义首页",
+                actionRequester = customizeRequester,
+                onUp = ::focusMenu,
+                onSelect = ::selectHomeSection,
+                onDown = { contentFocus.requestBlock(BLOCK_CONTENT) },
+                onAction = {
+                    homeHasFocus = false
+                    smartPlayRequest = null
+                    editingHome = true
+                },
+            )
+        } else if (sections.isNotEmpty() && !detailOpen) {
             LibrarySectionBar(
                 sections = sections,
                 selectedTab = selectedTab,
                 requesters = sections.map(sectionRequesters::getValue),
-                columns = galleryColumns.takeIf { activeModule == LibraryTab.CHRONO },
+                label = ::sectionLabel,
+                actionLabel = "$galleryColumns 列".takeIf { activeModule == LibraryTab.CHRONO },
+                actionDescription = "图库列数，当前 $galleryColumns 列",
                 onUp = { topFocus.request(topRequester(activeModule)) },
                 onSelect = { tab -> if (tab != selectedTab) selectTab(tab) },
                 onDown = { contentFocus.requestBlock(BLOCK_CONTENT) },
-                onCycleColumns = {
+                onAction = {
                     val options = SettingsStore.galleryColumnOptions
                     val next = if (galleryColumns < options.last) galleryColumns + 1 else options.first
                     SettingsStore.updateGalleryColumns(next)
@@ -548,6 +632,37 @@ fun LibraryScreen(
                     onLoadMedia = onLoadSmartAlbumMedia,
                     onOpenCollectionViewer = onOpenCollectionViewer,
                 )
+
+                yearCollection != null -> {
+                    val coverage = searchCoverage(
+                        openedYear, state.timelineYears, state.timelineLoadedYears, state.timelineFailedYears,
+                        state.timelineLoading, state.timelineError,
+                    )
+                    RemoteMediaDetailPane(
+                        requestId = yearCollection.sourceId,
+                        stateKey = yearCollection.id,
+                        title = yearCollection.title,
+                        contextTitle = yearCollection.title,
+                        loadingText = "正在读取这一年的照片与视频…",
+                        emptyCount = "0 项",
+                        failureTitle = "读取失败",
+                        failureSubtitle = "",
+                        emptyTitle = "这一年暂无照片或视频",
+                        emptySubtitle = "",
+                        emptyIcon = Icons.Outlined.Image,
+                        localMedia = yearCollection.items,
+                        localLoading = coverage.loading,
+                        localError = coverage.error,
+                        onRetryLocal = onRetryTimeline,
+                        onBack = {
+                            openedYear = null
+                            contentFocus.requestBlock(BLOCK_CONTENT)
+                        },
+                        onOpenPhoto = onOpenPhoto,
+                        onOpenVideo = onOpenVideo,
+                        onOpenCollectionViewer = onOpenCollectionViewer,
+                    )
+                }
 
                 openedMediaType != null -> RemoteMediaDetailPane(
                     requestId = openedMediaType.album.id,
@@ -629,16 +744,17 @@ fun LibraryScreen(
                 )
 
                 // 从原片返回时，等后台生成分组再交还焦点，避免先跳到其他页签或导航按钮。
-                (showFamilyReview && familyData == null) || (openedMediaTypeId != null && typeData == null) ->
+                (onHome && homeSection == HomeSection.MEMORIES && familyData == null) ||
+                    (showingYears && yearData == null) || (openedMediaTypeId != null && typeData == null) ->
                     EmptyState("正在整理照片…", modifier = Modifier.fillMaxSize())
 
                 else -> when (selectedTab) {
                     LibraryTab.ALL -> if (showCollectionWaterfall) {
                         HomeCollectionWaterfall(
-                            collections = smartCollections,
-                            selectedIndex = smartIndex,
-                            onSelect = { smartCollectionId = it.id },
-                            onOpenCollection = { openedSmartAlbumId = it.smartAlbumId },
+                            collections = homeCollections,
+                            selectedIndex = homeIndex,
+                            onSelect = ::selectHomeCard,
+                            onOpenCollection = ::openHomeCard,
                             contentFocus = contentFocus,
                             onUpToTopBar = ::focusMenu,
                             onClose = ::closeCollectionWaterfall,
@@ -647,47 +763,47 @@ fun LibraryScreen(
                             onRetry = onRetryLibrary,
                         )
                     } else {
+                        val smart = homeSection == HomeSection.SMART
+                        val timeline = homeSection == HomeSection.YEARS || homeSection == HomeSection.MEMORIES
+                        val loading = when (homeSection) {
+                            HomeSection.SMART -> !state.smartAlbumsLoaded
+                            HomeSection.PEOPLE -> !state.peopleLoaded
+                            HomeSection.PLACES -> readingPlaces
+                            else -> state.timelineLoading
+                        }
+                        val error = when (homeSection) {
+                            HomeSection.SMART -> state.smartAlbumsError
+                            HomeSection.PEOPLE -> state.peopleError
+                            HomeSection.PLACES -> if (mapIndex is MapPlaces.Unavailable && !readingPlaces)
+                                "暂时无法读取飞牛地图" else state.timelineError
+                            else -> state.timelineError
+                        }
                         ImmersiveHome(
                             collections = homeCollections,
-                            title = if (showFamilyReview) "哪年今日" else "智能分类",
-                            emptyMessage = if (showFamilyReview) "暂无往年这几天的照片" else "暂无智能分类",
-                            loading = state.isConnecting ||
-                                if (showFamilyReview) state.timelineLoading else !state.smartAlbumsLoaded,
-                            error = if (showFamilyReview) state.timelineError else state.smartAlbumsError,
-                            onRetry = if (showFamilyReview) onRetryTimeline else onRetryLibrary,
-                            selectedIndex = homeIndex,
-                            onSelect = {
-                                if (showFamilyReview) featuredMediaId = it.id else smartCollectionId = it.id
+                            title = homeSection.label,
+                            emptyMessage = when (homeSection) {
+                                HomeSection.SMART -> "暂无智能分类"
+                                HomeSection.PEOPLE -> "暂无已识别的人物"
+                                HomeSection.PLACES -> "还没有带地点的照片或视频"
+                                HomeSection.YEARS -> "暂无照片或视频"
+                                HomeSection.MEMORIES -> "暂无往年这几天的照片"
                             },
+                            loading = state.isConnecting || loading,
+                            error = error,
+                            onRetry = if (timeline) onRetryTimeline else onRetryLibrary,
+                            selectedIndex = homeIndex,
+                            onSelect = ::selectHomeCard,
                             lastZone = homeFocusZone,
                             onZoneChange = {
                                 homeFocusZone = it
                                 homeHasFocus = true
                             },
-                            onPlayCollection = { collection ->
-                                if (showFamilyReview) {
-                                    onOpenCollectionViewer(
-                                        ViewerRequest(
-                                            collection.items, 0, collection.title,
-                                            startSlideshow = true,
-                                        ),
-                                    )
-                                } else {
-                                    smartPlayRequest = collection
-                                }
-                            },
-                            onOpenCollection = if (showFamilyReview) null else ({ collection ->
-                                smartPlayRequest = null
-                                openedSmartAlbumId = collection.smartAlbumId
-                            }),
-                            secondaryLabel = "哪年今日".takeIf { !showFamilyReview && hasFamilyCollections },
-                            onSecondaryAction = {
-                                smartPlayRequest = null
-                                showFamilyReview = true
-                                homeFocusZone = HomeFocusZone.OPEN
-                                contentFocus.requestBlock(BLOCK_CONTENT)
-                            },
-                            onDownFromStrip = if (showFamilyReview) null else ({
+                            primaryPlays = smart || homeSection == HomeSection.MEMORIES,
+                            onPrimaryAction = { if (smart) smartPlayRequest = it else openHomeCard(it) },
+                            onOpenCollection = ::openHomeCard,
+                            secondaryLabel = "查看".takeIf { smart && hasHomeCollections },
+                            onSecondaryAction = { homeCollections.getOrNull(homeIndex)?.let(::openHomeCard) },
+                            onDownFromStrip = if (!smart) null else ({
                                 smartPlayRequest = null
                                 homeHasFocus = false
                                 showCollectionWaterfall = true
@@ -696,7 +812,7 @@ fun LibraryScreen(
                             contentFocus = contentFocus,
                             onUpToTopBar = {
                                 homeHasFocus = false
-                                focusMenu()
+                                sectionFocus.request(homeRequesters[homeSection])
                             },
                         )
                     }
@@ -1267,9 +1383,9 @@ private fun RecentTab(
                 focusedIndex = focusedIndex,
                 onFocused = { focusedMediaId = recent[it].id },
                 onFirstRowUp = onUp,
-                onClick = { _, item ->
+                onClick = { index, item ->
                     focusedMediaId = item.id
-                    openMedia(item, recent, LibraryTab.RECENT.label, onOpenPhoto, onOpenVideo)
+                    openMedia(item, recent, LibraryTab.RECENT.label, onOpenPhoto, onOpenVideo, index)
                 },
             )
         }
@@ -1304,7 +1420,7 @@ private fun FavoritesTab(
             onClick = { i, item ->
                 index = i
                 focusedId = item.id
-                openMedia(item, favorites, "收藏", onOpenPhoto, onOpenVideo)
+                openMedia(item, favorites, "收藏", onOpenPhoto, onOpenVideo, i)
             })
     }
 }
@@ -1602,7 +1718,7 @@ private fun RemoteMediaDetailPane(
                     openMedia(item, readyItems, contextTitle, { items, index, context ->
                         if (onOpenCollectionViewer == null) onOpenPhoto(items, index, context)
                         else onOpenCollectionViewer(ViewerRequest(items, index, context, slideshowKey = slideshowKey))
-                    }, onOpenVideo)
+                    }, onOpenVideo, index)
                 },
             )
         }
@@ -1937,79 +2053,83 @@ private fun sectionLabel(tab: LibraryTab): String = when (tab) {
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun LibrarySectionBar(
-    sections: List<LibraryTab>,
-    selectedTab: LibraryTab,
+private fun <T> LibrarySectionBar(
+    sections: List<T>,
+    selectedTab: T,
+    label: (T) -> String,
     requesters: List<FocusRequester>,
-    columns: Int?,
+    actionLabel: String?,
+    actionDescription: String? = null,
+    actionRequester: FocusRequester = remember { FocusRequester() },
     onUp: () -> Unit,
-    onSelect: (LibraryTab) -> Unit,
+    onSelect: (T) -> Unit,
     onDown: () -> Unit,
-    onCycleColumns: () -> Unit,
+    onAction: () -> Unit,
 ) {
-    val columnsRequester = remember { FocusRequester() }
     Row(
         Modifier.fillMaxWidth().padding(horizontal = TvDimen.ScreenPadding, vertical = TvDimen.SpaceXs),
         horizontalArrangement = Arrangement.spacedBy(TvDimen.SpaceS),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         sections.forEachIndexed { index, tab ->
-            val active = tab == selectedTab
-            TvFocusBox(
-                focusRequester = requesters[index],
-                onUp = onUp,
-                onFocusChanged = { if (it) onSelect(tab) },
-                onConfirm = {
-                    onSelect(tab)
-                    onDown()
-                },
-                onDown = onDown,
-                cornerRadiusDp = TvDimen.RadiusS.value.toInt(),
-                focusedScale = 1.025f,
-                modifier = Modifier.heightIn(min = TvDimen.CinemaHeaderHeight)
-                    .focusProperties {
-                        left = requesters.getOrNull(index - 1) ?: FocusRequester.Cancel
-                        right = requesters.getOrNull(index + 1)
-                            ?: if (columns != null) columnsRequester else FocusRequester.Cancel
-                    }
-                    .semantics {
-                        role = Role.Tab
-                        selected = active
-                    }
-                    .background(
-                        if (active) TvColor.Accent.copy(alpha = 0.12f) else TvColor.Surface,
-                        RoundedCornerShape(TvDimen.RadiusS),
-                    )
-                    .padding(horizontal = TvDimen.SpaceM, vertical = TvDimen.SpaceXs),
-            ) { focused ->
-                Text(
-                    sectionLabel(tab),
-                    color = when {
-                        active -> TvColor.Accent
-                        focused -> TvColor.TextPrimary
-                        else -> TvColor.TextSecondary
+            key(tab) {
+                val active = tab == selectedTab
+                TvFocusBox(
+                    focusRequester = requesters[index],
+                    onUp = onUp,
+                    onFocusChanged = { if (it) onSelect(tab) },
+                    onConfirm = {
+                        onSelect(tab)
+                        onDown()
                     },
-                    modifier = Modifier.align(Alignment.Center),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (active) FontWeight.SemiBold else null,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                    onDown = onDown,
+                    cornerRadiusDp = TvDimen.RadiusS.value.toInt(),
+                    focusedScale = 1.025f,
+                    modifier = Modifier.heightIn(min = TvDimen.CinemaHeaderHeight)
+                        .focusProperties {
+                            left = requesters.getOrNull(index - 1) ?: FocusRequester.Cancel
+                            right = requesters.getOrNull(index + 1)
+                                ?: if (actionLabel != null) actionRequester else FocusRequester.Cancel
+                        }
+                        .semantics {
+                            role = Role.Tab
+                            selected = active
+                        }
+                        .background(
+                            if (active) TvColor.Accent.copy(alpha = 0.12f) else TvColor.Surface,
+                            RoundedCornerShape(TvDimen.RadiusS),
+                        )
+                        .padding(horizontal = TvDimen.SpaceM, vertical = TvDimen.SpaceXs),
+                ) { focused ->
+                    Text(
+                        label(tab),
+                        color = when {
+                            active -> TvColor.Accent
+                            focused -> TvColor.TextPrimary
+                            else -> TvColor.TextSecondary
+                        },
+                        modifier = Modifier.align(Alignment.Center),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = if (active) FontWeight.SemiBold else null,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
-        if (columns != null) {
+        if (actionLabel != null) {
             Spacer(Modifier.weight(1f))
             DetailAction(
-                label = "$columns 列",
-                focusRequester = columnsRequester,
+                label = actionLabel,
+                focusRequester = actionRequester,
                 modifier = Modifier
                     .focusProperties {
                         left = requesters.last()
                         right = FocusRequester.Cancel
                     }
                     .verticalNav(onUp = onUp, onDown = onDown)
-                    .semantics { contentDescription = "图库列数，当前 $columns 列" },
-                onClick = onCycleColumns,
+                    .semantics { if (actionDescription != null) contentDescription = actionDescription },
+                onClick = onAction,
             )
         }
     }

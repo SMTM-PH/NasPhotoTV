@@ -6,7 +6,7 @@ struct FamilyReviewSection: View {
     var focus: FocusState<String?>.Binding
     var chooseAlbums: () -> Void
     var onRetry: () -> Void
-    var onPlay: (FamilyReview) -> Void
+    var onPlay: (UUID) -> Void
     var canRetry: Bool
 
     var body: some View {
@@ -48,10 +48,11 @@ struct FamilyReviewSection: View {
     }
 
     private func card(_ memory: FamilyReview) -> some View {
-        Button { onPlay(memory) } label: {
+        Button { onPlay(memory.playbackID) } label: {
             HStack(spacing: Tv.Dimen.spaceM) {
                 if let photo = memory.items.first {
                     RemoteImage(url: photo.thumbnailUrl.isEmpty ? photo.url : photo.thumbnailUrl)
+                        .id(memory.playbackID)
                         .frame(width: Tv.Dimen.spaceXl * 3, height: Tv.Dimen.spaceXl * 2)
                         .clipShape(RoundedRectangle(cornerRadius: Tv.Dimen.radiusM))
                         .accessibilityHidden(true)

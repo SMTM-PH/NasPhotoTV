@@ -23,6 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -62,6 +63,7 @@ internal fun FindMediaTab(
     var kind by rememberSaveable { mutableStateOf(FindMediaKind.ALL) }
     var query by rememberSaveable { mutableStateOf("") }
     var focusedId by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastIndex by rememberSaveable { mutableIntStateOf(0) }
     var chooseYear by remember { mutableStateOf(false) }
     var enterQuery by remember { mutableStateOf(false) }
     var restoreResultFocus by remember { mutableStateOf(false) }
@@ -85,8 +87,8 @@ internal fun FindMediaTab(
     val filtering = matches?.input !== input
     val coverage = searchCoverage(year, availableYears, loadedYears, failedYears, loading, error)
     val failure = coverage.error
-    val focusedIndex = remember(results, focusedId) {
-        results?.restoreCardIndex(focusedId, 0) { it.id } ?: 0
+    val focusedIndex = remember(results, focusedId, lastIndex) {
+        if (focusedId == null) 0 else results?.restoreCardIndex(focusedId, lastIndex) { it.id } ?: 0
     }
     val gridState = rememberLazyGridState(initialFirstVisibleItemIndex = focusedIndex / columns * columns)
     val yearRequester = remember { FocusRequester() }
@@ -113,7 +115,7 @@ internal fun FindMediaTab(
     }
     LaunchedEffect(restoreResultFocus, filtering, coverage, results) {
         if (!restoreResultFocus || filtering) return@LaunchedEffect
-        if (coverage.loading && focusedId != null && results?.none { it.id == focusedId } == true) {
+        if (coverage.loading && focusedId != null && results?.getOrNull(focusedIndex)?.id != focusedId) {
             return@LaunchedEffect
         }
         restoreResultFocus = false
@@ -174,11 +176,15 @@ internal fun FindMediaTab(
                 gridState = gridState,
                 focusRequest = mediaFocus,
                 focusedIndex = focusedIndex,
-                onFocused = { focusedId = results[it].id },
+                onFocused = {
+                    lastIndex = it
+                    focusedId = results[it].id
+                },
                 onFirstRowUp = { if (failure == null) queryRequester.requestFocus() else retryRequester.requestFocus() },
-                onClick = { _, item ->
+                onClick = { index, item ->
+                    lastIndex = index
                     focusedId = item.id
-                    openMedia(item, results, "找照片", onOpenPhoto, onOpenVideo)
+                    openMedia(item, results, "找照片", onOpenPhoto, onOpenVideo, index)
                 },
             )
             filtering || coverage.loading -> EmptyState("正在读取照片和视频…", modifier = Modifier.fillMaxSize())

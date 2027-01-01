@@ -5,6 +5,7 @@
 
 package com.nasphoto.tv.ui.video
 
+import android.os.Build
 import android.util.Log
 import android.view.LayoutInflater
 import android.widget.FrameLayout
@@ -40,6 +41,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -51,7 +53,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -67,9 +68,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -80,11 +82,12 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.nasphoto.tv.BuildConfig
 import com.nasphoto.tv.R
-import com.nasphoto.tv.data.fn.FnOsTransport
+import com.nasphoto.tv.ui.common.LocalNasMedia
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
 import com.nasphoto.tv.data.model.PlaybackSettings
 import com.nasphoto.tv.data.model.PortraitFit
+import com.nasphoto.tv.data.model.VideoOutput
 import com.nasphoto.tv.data.model.isPortraitVideo
 import com.nasphoto.tv.ui.common.MediaImage
 import com.nasphoto.tv.ui.library.TvFocusBox
@@ -96,7 +99,7 @@ import kotlinx.coroutines.delay
 /**
  * ================= 视频播放器（Media3 + NAS 鉴权串流） =================
  *
- * 遥控器：ENTER 播放/暂停 · ← → 快退/快进 10 秒 · ↑↓ 呼出/隐藏控制条 · BACK 退出。
+ * 遥控器：确定 播放/暂停 · ← → 快退/快进 10 秒 · ↑ 显示/隐藏控制条 · ↓ 调节播放 · 返回 退出。
  * 播放结束按 [PlaybackSettings.autoPlayNext] 自动进入下一条；[PlaybackSettings.loopMode] 单条循环。
  */
 @Composable
@@ -125,25 +128,31 @@ fun VideoPlayerScreen(
     }
 
     var index by remember { mutableIntStateOf(startIndex) }
-    var controlsVisible by remember { mutableStateOf(true) }
-    var isPlaying by remember { mutableStateOf(false) }
+    val current = videos.getOrNull(index)
+    // 每条视频从新的输出和画幅状态开始，避免首帧用到上一条的旋转或尺寸。
+    var attempt by remember(index, current) {
+        mutableStateOf(PlaybackAttempt(VideoStart(output = settings.videoOutput)))
+    }
+    val start = attempt.start
+    var controlsVisible by remember(index, current) { mutableStateOf(settings.showProgressOnStart) }
+    var isPlaying by remember(attempt) { mutableStateOf(false) }
     var controlsInteraction by remember { mutableIntStateOf(0) }
-    var buffering by remember { mutableStateOf(true) }
+    var buffering by remember(attempt) { mutableStateOf(true) }
     /** 非空表示当前素材播放失败，舞台层需要显示可见的错误提示 */
-    var playError by remember { mutableStateOf<String?>(null) }
+    var playError by remember(attempt) { mutableStateOf<PlaybackFailure?>(null) }
     /** 当前生效的竖屏适配方式（会话内可切换，默认取设置） */
     var portraitFit by remember { mutableStateOf(settings.portraitFit) }
     /**
      * 手动旋转（默认取设置，播放中 MENU 可临时覆盖当前这一条）。
      * 个别素材的方向元数据写错 / 缺失时，用户自己转 90°/180°/270° 就能看正。
      */
-    var manualRotation by remember { mutableStateOf(settings.rotation) }
+    var manualRotation by remember(index, current) { mutableStateOf(settings.rotation) }
     /**
      * 解码器回报「尚未应用的旋转」（0/90/180/270）。
      * MediaCodecVideoRenderer 通常会自己把 90/270 折算进宽高并把这里置 0；
      * 少数走其它渲染路径的素材会留下非零值，此时要由 UI 补旋一次，否则画面是躺着的。
      */
-    var autoRotationDegrees by remember { mutableIntStateOf(0) }
+    var autoRotationDegrees by remember(attempt) { mutableIntStateOf(0) }
     /** 最终生效角度 = 手动覆盖 + 解码器未应用的旋转 */
     val effectiveDegrees = (manualRotation.degrees + autoRotationDegrees) % 360
     /**
@@ -153,7 +162,7 @@ fun VideoPlayerScreen(
      * 出现过宽高为 0 的条目），只按 `MediaItem.resolution` 判断会漏掉竖屏视频，
      * 于是它们仍然左右黑边。解码器给出的尺寸是权威值，作为 [isPortraitVideo] 的兜底。
      */
-    var decodedSize by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var decodedSize by remember(attempt) { mutableStateOf<Pair<Int, Int>?>(null) }
 
     val context = LocalContext.current
     /**
@@ -169,7 +178,6 @@ fun VideoPlayerScreen(
         controlsInteraction += 1
     }
 
-    val current = videos.getOrNull(index)
     val portrait = isPortraitPlayback(current, decodedSize)
 
     // 缓冲预算跟着素材码率走：4K 60fps 原片 120–150 Mbps，用固定 48 MB 只能缓冲 3 秒，
@@ -183,9 +191,9 @@ fun VideoPlayerScreen(
         )
     }
 
-    // 缓冲参数在 DefaultLoadControl 里是 final，运行时改不了；所以按计划重建播放器。
-    // 同一档码率（如连续几条 4K60）算出的计划相同，不会来回重建。
-    val player = remember(bufferPlan) {
+    // 相同缓冲计划不代表视频的编码、裁切或输出尺寸相同。换片时一并释放旧解码器和输出层。
+    val transport = LocalNasMedia.current.transport
+    val player = remember(attempt, bufferPlan, transport) {
         // 只开「解码失败自动回退」。注意不要用 forceEnableMediaCodecAsynchronousQueueing()：
         // 本机（MTK Android 9）的 JMediaCodec 在异步回调里会直接 SIGABRT
         // （android_media_MediaCodec.cpp:874 "Should not be here"），实测必崩。
@@ -205,22 +213,62 @@ fun VideoPlayerScreen(
                     .build(),
             )
             .setMediaSourceFactory(
-                DefaultMediaSourceFactory(FnOsTransport.mediaDataSourceFactory(context)),
+                DefaultMediaSourceFactory(transport.mediaDataSourceFactory(context)),
             )
             .build()
             .apply {
                 repeatMode = if (settings.loopMode) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-                playWhenReady = true
+                playWhenReady = false
             }
     }
 
-    fun retryPlayback() {
-        if (playError == null) return
-        playError = null
-        buffering = true
-        // prepare() 重试当前媒体，保留已播放的位置和画面方向。
-        player.prepare()
-        player.play()
+    var edit by remember(player, index) { mutableStateOf<PlaybackAdjustments?>(null) }
+    var playbackSpeed by remember { mutableFloatStateOf(1f) }
+    val activeAttempt = attempt
+
+    fun syncPlayback() {
+        player.playWhenReady = activeAttempt.canPlay(editing = edit != null, failed = playError != null)
+    }
+
+    fun finishEdit(apply: Boolean) {
+        val settingsDraft = edit ?: return
+        edit = null
+        if (apply) {
+            // 确认时再核对一次，避免缓冲期间变化的轨道或时长让选择失效。
+            val currentDraft = player.adjustments(settingsDraft)
+            if (currentDraft.canSetSpeed) playbackSpeed = currentDraft.speed
+            val restart = currentDraft.restartForOutput(start.output)
+            if (restart != null) {
+                attempt = PlaybackAttempt(restart)
+                showControls()
+                return
+            }
+            if (currentDraft.canSelectQuality) {
+                attempt.quality = currentDraft.quality
+                player.selectResolution(currentDraft.quality)
+            }
+            if (currentDraft.canSetSpeed) player.setPlaybackSpeed(playbackSpeed)
+            currentDraft.targetMs?.let { player.seekTo(it) }
+        }
+        activeAttempt.requestedPlay = settingsDraft.resume
+        syncPlayback()
+        showControls()
+    }
+
+    fun back() {
+        if (edit != null) finishEdit(apply = false) else onClose()
+    }
+
+    fun setPlaying(play: Boolean) {
+        if (play && player.playbackState == Player.STATE_ENDED) player.seekToDefaultPosition()
+        activeAttempt.requestedPlay = play
+        syncPlayback()
+        showControls()
+    }
+
+    fun retryPlayback(output: VideoOutput) {
+        val failure = playError ?: return
+        attempt = PlaybackAttempt(failure.retry.copy(output = output))
         showControls()
     }
 
@@ -228,7 +276,6 @@ fun VideoPlayerScreen(
         val target = index + offset
         if (target in videos.indices) {
             index = target
-            showControls()
         }
     }
 
@@ -236,43 +283,70 @@ fun VideoPlayerScreen(
         onDispose { player.release() }
     }
 
-    // Debug 包把解码器与丢帧写进 logcat，方便在真机上判断「卡顿」是网络、
-    // 缓冲还是解码能力不足；Release 包不带这条监听。
-    DisposableEffect(player) {
-        val listener = if (BuildConfig.DEBUG) {
-            object : AnalyticsListener {
-                override fun onVideoDecoderInitialized(
-                    eventTime: AnalyticsListener.EventTime,
-                    decoderName: String,
-                    initializedTimestampMs: Long,
-                    initializationDurationMs: Long,
-                ) {
-                    Log.d(TAG, "decoder=$decoderName init=${initializationDurationMs}ms")
-                }
-
-                override fun onDroppedVideoFrames(
-                    eventTime: AnalyticsListener.EventTime,
-                    droppedFrames: Int,
-                    elapsedMs: Long,
-                ) {
-                    Log.d(TAG, "droppedFrames=$droppedFrames elapsed=${elapsedMs}ms")
-                }
-            }
-        } else {
-            null
+    LifecycleResumeEffect(player) {
+        activeAttempt.foreground = true
+        syncPlayback()
+        onPauseOrDispose {
+            activeAttempt.foreground = false
+            player.pause()
         }
-        listener?.let(player::addAnalyticsListener)
-        onDispose { listener?.let(player::removeAnalyticsListener) }
+    }
+
+    // 只有用户选中画面输出时才显示解码器名称。发布包不记录日志。
+    var decoder by remember(player) { mutableStateOf<String?>(null) }
+    DisposableEffect(player) {
+        val listener = object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                decoder = decoderName
+                if (BuildConfig.DEBUG) Log.d(TAG, "decoder=$decoderName init=${initializationDurationMs}ms")
+            }
+
+            override fun onDroppedVideoFrames(
+                eventTime: AnalyticsListener.EventTime,
+                droppedFrames: Int,
+                elapsedMs: Long,
+            ) {
+                if (BuildConfig.DEBUG) Log.d(TAG, "droppedFrames=$droppedFrames elapsed=${elapsedMs}ms")
+            }
+        }
+        player.addAnalyticsListener(listener)
+        onDispose { player.removeAnalyticsListener(listener) }
     }
 
     DisposableEffect(player, index) {
+        val itemIndex = index
         val listener = object : Player.Listener {
+            private var restoringQuality = start.quality
+
+            override fun onTracksChanged(tracks: Tracks) {
+                // 新播放器需要等新轨道就绪，按分辨率匹配，不能沿用旧 TrackGroup。
+                val size = restoringQuality ?: return
+                if (tracks.groups.none { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }) return
+                restoringQuality = null
+                player.selectResolution(size)
+            }
+
+            override fun onEvents(player: Player, events: Player.Events) {
+                // 在起播前打开面板，仍能收到准备完成后的时长和轨道。
+                edit?.let { edit = player.adjustments(it) }
+            }
+
             override fun onPlaybackStateChanged(state: Int) {
+                if (attempt !== activeAttempt) return
+                if (state == Player.STATE_READY) activeAttempt.wasReady = true
                 buffering = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_ENDED) {
-                    if (settings.autoPlayNext && index < videos.lastIndex) {
-                        index += 1
+                    val advance = activeAttempt.canPlay(editing = edit != null, failed = playError != null)
+                    activeAttempt.requestedPlay = false
+                    if (advance && settings.autoPlayNext && itemIndex < videos.lastIndex && index == itemIndex) {
+                        index = itemIndex + 1
                     } else {
+                        player.pause()
                         isPlaying = false
                         controlsVisible = true
                     }
@@ -298,16 +372,14 @@ fun VideoPlayerScreen(
              * error，若不处理用户只能看到一块永久黑屏。
              */
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                if (attempt !== activeAttempt || itemIndex != index) return
+                val retry = activeAttempt.retryState(player.currentPosition, edit)
+                edit = null
                 Log.w(TAG, "playbackError=${error.errorCodeName} cause=${error.cause?.javaClass?.simpleName}")
-                val fallback = describePlayerError(error)
-                // 解码类失败时，用设备能力 + 视频规格生成针对性诊断（见 VideoCapabilityProbe）
-                val assessment = videos.getOrNull(index)?.let {
-                    VideoCapabilityProbe.assess(it, deviceProfile)
-                }
-                playError = VideoCapabilityProbe.describeFailure(
-                    errorCode = error.errorCode,
-                    fallbackMessage = fallback,
-                    assessment = assessment ?: VideoCapabilityProbe.Assessment(false, null),
+                playError = error.toFailure(
+                    retry,
+                    current?.let { VideoCapabilityProbe.assess(it, deviceProfile) }
+                        ?: VideoCapabilityProbe.Assessment(false, null),
                 )
                 buffering = false
                 isPlaying = false
@@ -318,24 +390,18 @@ fun VideoPlayerScreen(
         onDispose { player.removeListener(listener) }
     }
 
-    // 依赖 player：缓冲计划变化会重建播放器，新实例必须重新装载当前素材
-    LaunchedEffect(player, index) {
-        val item = videos.getOrNull(index) ?: return@LaunchedEffect
-        playError = null
-        decodedSize = null
-        // 换片必须把上一条的旋转状态清掉，否则「临时转了这一条」会误伤后面所有视频。
-        autoRotationDegrees = 0
-        manualRotation = settings.rotation
-        player.setMediaItem(androidx.media3.common.MediaItem.fromUri(item.url))
+    LaunchedEffect(player) {
+        val item = current ?: return@LaunchedEffect
+        player.setMediaItem(androidx.media3.common.MediaItem.fromUri(item.url), start.positionMs)
+        if (player.isCommandAvailable(Player.COMMAND_SET_SPEED_AND_PITCH)) {
+            player.setPlaybackSpeed(playbackSpeed)
+        }
         player.prepare()
-        player.play()
-        buffering = true
-        showControls()
     }
 
     // 只由用户操作重置计时；进度变化不能取消自动隐藏。
-    LaunchedEffect(controlsVisible, isPlaying, controlsInteraction) {
-        if (controlsVisible && isPlaying) {
+    LaunchedEffect(player, controlsVisible, isPlaying, controlsInteraction, edit != null) {
+        if (controlsVisible && isPlaying && edit == null) {
             delay(3200)
             controlsVisible = false
         }
@@ -356,7 +422,7 @@ fun VideoPlayerScreen(
         }
     }
 
-    BackHandler(onBack = onClose)
+    BackHandler(onBack = ::back)
 
     Box(
         modifier = modifier
@@ -364,43 +430,54 @@ fun VideoPlayerScreen(
             .background(Color.Black)
             .onPreviewKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                val draft = edit
                 when (event.key) {
                     Key.Back, Key.Escape -> {
-                        onClose()
+                        back()
                         true
                     }
 
                     Key.DirectionCenter, Key.Enter, Key.NumPadEnter -> {
                         if (hasPlaybackError) return@onPreviewKeyEvent false
-                        if (player.isPlaying) player.pause() else player.play()
-                        showControls()
+                        if (draft != null) finishEdit(apply = true)
+                        else setPlaying(!activeAttempt.requestedPlay || player.playbackState == Player.STATE_ENDED)
                         true
                     }
 
                     Key.MediaPlayPause, Key.MediaPlay, Key.MediaPause,
                     -> {
-                        if (player.isPlaying) player.pause() else player.play()
-                        showControls()
-                        true
-                    }
-
-                    Key.DirectionLeft -> {
-                        if (hasPlaybackError) return@onPreviewKeyEvent false
-                        player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L))
-                        showControls()
-                        true
-                    }
-
-                    Key.DirectionRight -> {
-                        if (hasPlaybackError) return@onPreviewKeyEvent false
-                        player.seekTo(player.currentPosition + 10_000L)
-                        showControls()
-                        true
-                    }
-
-                    Key.DirectionUp, Key.DirectionDown -> {
                         if (hasPlaybackError) return@onPreviewKeyEvent true
-                        if (controlsVisible) controlsVisible = false else showControls()
+                        val playing = draft?.resume ?: activeAttempt.requestedPlay
+                        edit = null
+                        setPlaying(event.key == Key.MediaPlay || (event.key == Key.MediaPlayPause && !playing))
+                        true
+                    }
+
+                    Key.DirectionLeft, Key.DirectionRight -> {
+                        if (hasPlaybackError) return@onPreviewKeyEvent false
+                        val direction = if (event.key == Key.DirectionLeft) -1 else 1
+                        if (draft != null) {
+                            edit = draft.adjust(direction)
+                            return@onPreviewKeyEvent true
+                        }
+                        if (player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) {
+                            val end = player.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+                            player.seekTo((player.currentPosition + direction * 10_000L).coerceIn(0L, end))
+                        }
+                        showControls()
+                        true
+                    }
+
+                    Key.DirectionDown, Key.DirectionUp -> {
+                        if (hasPlaybackError) return@onPreviewKeyEvent true
+                        val down = event.key == Key.DirectionDown
+                        if (draft != null) {
+                            edit = draft.move(if (down) 1 else -1)
+                        } else if (down) {
+                            edit = player.adjustments().copy(output = start.output, resume = activeAttempt.requestedPlay)
+                            syncPlayback()
+                            showControls()
+                        } else if (controlsVisible) controlsVisible = false else showControls()
                         true
                     }
 
@@ -476,14 +553,16 @@ fun VideoPlayerScreen(
         BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             val fitScale = rotationFitScale(maxWidth.value, maxHeight.value, effectiveDegrees)
             val needsRotation = effectiveDegrees != 0
-            key(needsRotation) {
+            val texture = start.output.usesTexture(effectiveDegrees)
+            key(player, texture) {
                 AndroidView(
                     factory = { ctx ->
-                        // 默认使用 SurfaceView。需要对画面应用额外旋转时才启用 TextureView。
-                        val playerView = if (needsRotation) {
+                        val playerView = if (texture) {
                             LayoutInflater.from(ctx).inflate(R.layout.player_view_rotatable, null) as PlayerView
                         } else {
-                            PlayerView(ctx)
+                            PlayerView(ctx).apply {
+                                if (Build.VERSION.SDK_INT == 34) setEnableComposeSurfaceSyncWorkaround(true)
+                            }
                         }
                         playerView.apply {
                             layoutParams = FrameLayout.LayoutParams(
@@ -499,7 +578,7 @@ fun VideoPlayerScreen(
                     },
                     modifier = Modifier
                         .fillMaxSize(fitScale)
-                        .graphicsLayer { rotationZ = effectiveDegrees.toFloat() },
+                        .then(if (needsRotation) Modifier.graphicsLayer { rotationZ = effectiveDegrees.toFloat() } else Modifier),
                     update = { view ->
                         view.player = player
                         // FILL：按高度铺满并裁掉左右（竖屏素材会切掉上下）；FIT/AUTO：完整画面
@@ -539,11 +618,13 @@ fun VideoPlayerScreen(
             PlaybackFailureCard(
                 title = failedItem?.title.orEmpty(),
                 spec = failedItem?.resolution.orEmpty(),
-                reason = err,
+                reason = err.reason,
                 position = index + 1,
                 total = videos.size,
                 retryFocus = retryFocus,
-                onRetry = ::retryPlayback,
+                onRetry = { retryPlayback(start.output) },
+                alternateOutput = start.output.alternate().takeIf { err.canSwitchOutput },
+                onSwitchOutput = ::retryPlayback,
                 onNext = if (index < videos.lastIndex) ({ moveToVideo(1) }) else null,
                 onClose = onClose,
                 modifier = Modifier.align(Alignment.Center),
@@ -564,6 +645,18 @@ fun VideoPlayerScreen(
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize(),
         ) {
+            val adjustments = edit
+            if (adjustments?.focus == VideoSetting.OUTPUT) {
+                val format = player.videoFormat
+                PlaybackOutputInfo(
+                    edit = adjustments,
+                    active = start.output,
+                    rotation = effectiveDegrees,
+                    decoder = decoder,
+                    video = videoSummary(format?.sampleMimeType, decodedSize, format?.frameRate),
+                )
+                return@AnimatedVisibility
+            }
             Column(Modifier.fillMaxSize()) {
                 Row(
                     Modifier
@@ -630,7 +723,14 @@ fun VideoPlayerScreen(
 
                 Spacer(Modifier.weight(1f))
 
-                Column(
+                if (adjustments != null) {
+                    PlaybackAdjustmentPanel(
+                        edit = adjustments,
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                            .padding(bottom = TvDimen.SpaceM)
+                            .fillMaxWidth(0.6f),
+                    )
+                } else Column(
                     Modifier
                         .fillMaxWidth()
                         .background(
@@ -640,7 +740,7 @@ fun VideoPlayerScreen(
                         )
                         .padding(horizontal = TvDimen.ScreenPadding, vertical = TvDimen.SpaceM),
                 ) {
-                    PlaybackProgress(player = player, isPlaying = isPlaying)
+                    PlaybackProgress(player, isPlaying, playbackSpeed, decodedSize)
                 }
             }
         }
@@ -661,6 +761,8 @@ private fun PlaybackFailureCard(
     total: Int,
     retryFocus: FocusRequester,
     onRetry: () -> Unit,
+    alternateOutput: VideoOutput?,
+    onSwitchOutput: (VideoOutput) -> Unit,
     onNext: (() -> Unit)?,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
@@ -700,7 +802,7 @@ private fun PlaybackFailureCard(
         }
         if (spec.isNotBlank()) {
             Text(
-                text = "$spec · 原片直连（飞牛未提供转码流）",
+                text = "$spec · 原片直连",
                 color = TvColor.TextTertiary,
                 fontSize = TvType.Tiny,
             )
@@ -723,6 +825,9 @@ private fun PlaybackFailureCard(
                 focusRequester = retryFocus,
                 onClick = onRetry,
             )
+            if (alternateOutput != null) {
+                PlaybackFailureAction("改用${alternateOutput.label}输出", onClick = { onSwitchOutput(alternateOutput) })
+            }
             if (onNext != null) PlaybackFailureAction("下一条", onClick = onNext)
             PlaybackFailureAction("返回", onClick = onClose)
         }
@@ -762,7 +867,7 @@ private fun PlaybackFailureAction(
 
 /** 进度只在控制层内更新，隐藏后移出组合，不再使整个播放页面每 400ms 重组。 */
 @Composable
-private fun PlaybackProgress(player: Player, isPlaying: Boolean) {
+private fun PlaybackProgress(player: Player, isPlaying: Boolean, speed: Float, decodedSize: Pair<Int, Int>?) {
     var positionMs by remember(player) { mutableLongStateOf(0L) }
     var durationMs by remember(player) { mutableLongStateOf(0L) }
 
@@ -786,13 +891,16 @@ private fun PlaybackProgress(player: Player, isPlaying: Boolean) {
             )
             Spacer(Modifier.width(TvDimen.SpaceS))
             Text(
-                text = "${formatTime(positionMs)} / ${formatTime(durationMs)}",
+                text = "${formatTime(positionMs)} / ${formatTime(durationMs)}  ·  ${speed.speedLabel}",
                 fontSize = TvType.Caption,
                 color = TvColor.TextSecondary,
             )
+            decodedSize?.let { (width, height) ->
+                Text("  ·  ${width}×$height", fontSize = TvType.Caption, color = TvColor.TextSecondary)
+            }
             Spacer(Modifier.weight(1f))
             Text(
-                text = "ENTER 播放/暂停 · ←→ 快进 10 秒 · BACK 返回",
+                text = "确定 播放/暂停 · ←→ 10 秒 · ↓ 播放与画面调节 · ↑ 显示/隐藏",
                 fontSize = TvType.Tiny,
                 color = TvColor.TextTertiary,
             )
@@ -801,7 +909,7 @@ private fun PlaybackProgress(player: Player, isPlaying: Boolean) {
 }
 
 @Composable
-private fun ProgressTrack(positionMs: Long, durationMs: Long) {
+internal fun ProgressTrack(positionMs: Long, durationMs: Long) {
     val fraction = if (durationMs > 0) {
         (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
     } else {
@@ -886,42 +994,10 @@ internal fun isPortraitPlayback(item: MediaItem?, decoded: Pair<Int, Int>?): Boo
     return item.isPortraitVideo()
 }
 
-private fun formatTime(ms: Long): String {
+internal fun formatTime(ms: Long): String {
     val total = (ms / 1000).coerceAtLeast(0)
     val h = total / 3600
     val m = (total % 3600) / 60
     val s = total % 60
     return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
 }
-
-/**
- * 把 ExoPlayer 的 PlaybackException 翻成电视上看得懂的一句话。
- *
- * 原型阶段素材直接来自相机/无人机：4K 60fps HEVC 10bit 这类格式
- * 在电视盒子与模拟器上常被判为 NO_EXCEEDS_CAPABILITIES，必须让用户
- * 知道是「设备解不了」而不是「NAS 挂了」。
- */
-private fun describePlayerError(error: androidx.media3.common.PlaybackException): String =
-    when (error.errorCode) {
-        androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FAILED,
-        androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
-        -> "设备解码能力不足（可能是 4K / 10bit / 高帧率素材）"
-
-        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
-        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
-        -> "这台电视不支持该视频格式"
-
-        androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-        androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
-        -> "网络连接失败，检查电视与 NAS 是否在同一局域网"
-
-        androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
-        androidx.media3.common.PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
-        -> "NAS 上没有找到这个视频文件"
-
-        androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
-        -> "读取视频数据失败"
-
-        else -> error.errorCodeName
-    }

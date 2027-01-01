@@ -47,6 +47,15 @@ class InMemoryCookieJarTest {
     }
 
     @Test
+    fun closedJarDiscardsExistingCookiesAndLateWrites() {
+        val jar = InMemoryCookieJar()
+        jar.saveFromResponse(url, listOf(cookie("os-access-code", "old")))
+        jar.close()
+        jar.saveFromResponse(otherUrl, listOf(cookie("trim-session", "late")))
+        assertTrue(jar.loadForRequest(url).isEmpty())
+    }
+
+    @Test
     fun `same name is updated in place`() {
         val jar = InMemoryCookieJar()
         jar.saveFromResponse(url, listOf(cookie("os-access-code", "old")))

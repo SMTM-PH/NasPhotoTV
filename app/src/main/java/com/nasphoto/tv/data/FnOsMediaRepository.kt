@@ -42,6 +42,7 @@ class FnOsMediaRepository(
 
     private val access = connection.toFnOsAccess()
     private val api = FnOsApi(access)
+    internal val transport get() = api.transport
     private val baseUrl = access.baseUrl
 
     private var recentCache: List<MediaItem> = emptyList()
@@ -342,7 +343,7 @@ class FnOsMediaRepository(
 
         val urls = resolveMediaUrls(json, id, baseUrl)
         val fileName = firstNonBlank(json, "fileName", "name")
-        val isVideo = json.optString("category").equals("video", ignoreCase = true)
+        val isVideo = isVideoRecord(json)
         val extension = fileName.substringAfterLast('.', "").uppercase()
         val width = json.optInt("width", 0)
         val height = json.optInt("height", 0)

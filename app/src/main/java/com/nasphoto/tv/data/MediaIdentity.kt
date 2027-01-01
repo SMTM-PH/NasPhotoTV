@@ -24,7 +24,8 @@ private fun NasConnection.identityDigest(includeCredentials: Boolean): String {
         scheme.trim().lowercase(Locale.ROOT),
         host.trim().lowercase(Locale.ROOT),
         port.toString(),
-        basePath.trim().lowercase(Locale.ROOT),
+        // 反代的路径区分大小写，主机名才可以忽略大小写。
+        basePath.trim(),
         activeAccountId,
         username,
     ) + if (includeCredentials) listOf(password, accessCode) else emptyList()

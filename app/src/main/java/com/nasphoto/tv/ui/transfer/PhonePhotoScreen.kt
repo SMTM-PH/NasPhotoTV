@@ -63,7 +63,7 @@ import com.nasphoto.tv.data.PhonePhotoFiles
 import com.nasphoto.tv.data.PhoneNasBackupState
 import com.nasphoto.tv.data.PhonePhotoNasBackup
 import com.nasphoto.tv.data.PhonePhotoUpload
-import com.nasphoto.tv.ui.common.NasImageLoader
+import com.nasphoto.tv.ui.common.LocalNasMedia
 import com.nasphoto.tv.ui.library.TvFocusBox
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
@@ -105,7 +105,7 @@ private fun PhonePhotoSession(
     val nasStatus = nasBackup?.state?.collectAsStateWithLifecycle()?.value
     val receiver = remember(context, nasBackup) {
         PhonePhotoUpload(context, ownerKey) {
-            nasBackup?.requestSave()
+            nasBackup?.photosChanged()
             scope.launch { uploadVersion++ }
         }
     }
@@ -114,8 +114,12 @@ private fun PhonePhotoSession(
     val cancelFocus = remember { FocusRequester() }
     val displayFocus = remember { FocusRequester() }
 
-    LaunchedEffect(context, uploadVersion) {
-        photos = withContext(Dispatchers.IO) { PhonePhotoFiles.photos(context, ownerKey) }
+    // 展示和清空确认沿用操作前的照片列表。回到接收页再读一次，补上停服前刚落盘的照片。
+    LaunchedEffect(context, uploadVersion, receivingReady) {
+        if (!receivingReady) return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) { PhonePhotoFiles.photos(context, ownerKey) }
+        // 停服后到重组取消任务前，旧读取也可能已经排队返回。
+        if (receivingReady) photos = loaded
     }
 
     fun stopReceiving() {
@@ -195,11 +199,7 @@ private fun PhonePhotoSession(
                 )
                 Spacer(Modifier.height(TvDimen.SpaceS))
                 Text(
-                    if ((nasStatus?.pendingCount ?: 0) > 0) {
-                        "将移除本机接收的 ${photos.size} 张照片，其中 ${nasStatus?.pendingCount} 张尚未确认入库。"
-                    } else {
-                        "将移除本机接收的 ${photos.size} 张照片。"
-                    },
+                    clearPhonePhotosMessage(photos.size, nasStatus),
                     color = TvColor.TextSecondary,
                     fontSize = TvType.Caption,
                 )
@@ -209,12 +209,13 @@ private fun PhonePhotoSession(
                     TransferAction("清空", onClick = {
                         if (!clearing) {
                             clearing = true
+                            val confirmed = photos
                             scope.launch {
                                 photos = withContext(Dispatchers.IO) {
-                                    PhonePhotoFiles.clear(context, ownerKey)
+                                    PhonePhotoFiles.clear(context, ownerKey, confirmed)
+                                    nasBackup?.photosChanged()
                                     PhonePhotoFiles.photos(context, ownerKey)
                                 }
-                                nasBackup?.requestSave()
                                 clearing = false
                                 confirmingClear = false
                             }
@@ -247,6 +248,17 @@ private fun PhonePhotoSession(
                 confirmingClear = true
             },
         )
+    }
+}
+
+internal fun clearPhonePhotosMessage(count: Int, nasStatus: PhoneNasBackupState?): String {
+    val message = "将移除本机接收的 ${count} 张照片"
+    return when {
+        nasStatus == null -> "$message。"
+        // 入库统计与接收列表异步更新，统计可能还包含未展示的新照片。
+        nasStatus.savedCount + nasStatus.pendingCount != count -> "$message。部分照片可能尚未入库。"
+        nasStatus.pendingCount > 0 -> "$message，其中 ${nasStatus.pendingCount} 张尚未确认入库。"
+        else -> "$message。"
     }
 }
 
@@ -343,7 +355,7 @@ private fun PhotoReception(
                     val recent = photos.firstOrNull()
                     if (recent != null) {
                         AsyncImage(recent, "最近接收的照片", modifier = Modifier.fillMaxSize(),
-                            imageLoader = NasImageLoader.get(LocalContext.current), contentScale = ContentScale.Fit)
+                            imageLoader = LocalNasMedia.current.get(LocalContext.current), contentScale = ContentScale.Fit)
                     } else {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Icon(Icons.Outlined.PhotoLibrary, null, Modifier.size(30.dp), tint = TvColor.TextMuted)
@@ -391,7 +403,7 @@ private fun PhotoDisplay(
     ) {
         Crossfade(photos[index], Modifier.fillMaxSize(), tween(280), label = "phonePhoto") { photo ->
             AsyncImage(photo, "手机照片", modifier = Modifier.fillMaxSize(),
-                imageLoader = NasImageLoader.get(LocalContext.current), contentScale = ContentScale.Fit)
+                imageLoader = LocalNasMedia.current.get(LocalContext.current), contentScale = ContentScale.Fit)
         }
         Row(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(TvColor.Bg.copy(alpha = 0.82f))

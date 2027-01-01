@@ -11,6 +11,7 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.pixelSize
 
@@ -189,24 +190,31 @@ object VideoCapabilityProbe {
         return Assessment(false, null)
     }
 
-    /**
-     * 把失败诊断写成一句电视上能看懂的话。
-     * [errorCode] 用 ExoPlayer PlaybackException.errorCode 的数值，避免这里依赖 media3 类型。
-     */
-    fun describeFailure(errorCode: Int, fallbackMessage: String, assessment: Assessment): String {
-        // 解码类错误：优先用预检给出的针对性诊断
-        val isDecodeError = errorCode in DECODE_ERROR_CODES
-        if (isDecodeError && assessment.reason != null) return assessment.reason
-        return fallbackMessage
+    /** 只有解码器或视频帧输出异常才建议尝试切换输出。切换输出无法改变片源格式。 */
+    internal fun canTryAlternateOutput(errorCode: Int): Boolean = when (errorCode) {
+        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED,
+        PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED,
+        PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED,
+        -> true
+        else -> false
     }
 
-    private val DECODE_ERROR_CODES = setOf(
-        2001, // ERROR_CODE_DECODER_INIT_FAILED
-        2002, // ERROR_CODE_DECODING_FAILED
-        2004, // ERROR_CODE_DECODER_QUERY_FAILED
-        2008, // ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
-        2010, // ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
-    )
+    /** 仅在解码或格式失败时补充预检结果，保留网络、封装和输出故障的实际原因。 */
+    fun describeFailure(errorCode: Int, fallbackMessage: String, assessment: Assessment): String {
+        if (!assessment.risky || assessment.reason == null) return fallbackMessage
+        return when (errorCode) {
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+            -> assessment.reason
+            else -> fallbackMessage
+        }
+    }
 
     /** 把最大面积近似成「宽×高」文案，用于给用户一个量级概念 */
     internal fun formatMaxResolution(maxPixels: Long): String {

@@ -93,9 +93,9 @@ internal fun SlideshowSettingsOverlay(
         }
         val musicStatus = when {
             !profile.musicEnabled -> "已关闭"
-            track != null -> track.name
+            track != null -> track.title
             profile.trackName != null -> "曲目不可用"
-            else -> "未上传"
+            else -> "选择配乐"
         }
         SettingsDialog(onClose) {
             LaunchedEffect(Unit) {
@@ -181,7 +181,7 @@ internal fun SlideshowSettingsOverlay(
                         focusRequester = musicFocus,
                         onFocus = {},
                         valueOverride = musicStatus,
-                        hintOverride = "选择已上传的曲目，或静音放映",
+                        hintOverride = "选择内置配乐、手机上传的音乐或静音放映",
                         modifier = Modifier.focusProperties { down = playFocus },
                         onConfirm = {
                             returnFocus = musicFocus

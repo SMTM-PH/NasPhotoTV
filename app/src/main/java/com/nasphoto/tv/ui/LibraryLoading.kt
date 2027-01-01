@@ -12,6 +12,7 @@ import com.nasphoto.tv.data.fn.FnOsException
 import com.nasphoto.tv.data.model.Album
 import com.nasphoto.tv.data.model.MediaItem
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -71,23 +72,72 @@ internal suspend fun loadAlbumLists(
     }
 }
 
-/** 已选年份可能先于最新年份返回，此时保留首屏预览，直到对应年份完成。 */
+/** 预览和年份索引同时读取。两个协程都在调用方的主线程合并、发布同一轮结果。 */
+internal suspend fun loadLibraryTimeline(
+    needsPreview: Boolean,
+    retries: ReceiveChannel<Unit>,
+    loadPreview: suspend () -> List<MediaItem>,
+    load: suspend (resume: Boolean, progress: (TimelineProgress) -> Unit) -> TimelineProgress,
+    publish: ((LibraryState) -> LibraryState) -> Unit,
+) = coroutineScope {
+    var preview = emptyList<MediaItem>()
+    var latest: TimelineProgress? = null
+    val previewJob = if (needsPreview) launch {
+        val photos = libraryRequest { loadPreview() }.orEmpty()
+        ensureActive()
+        if (photos.isEmpty()) return@launch
+        preview = photos
+        // 预览可能晚于优先年份或失败提示，只补照片，不覆盖已发布的加载状态。
+        val items = latest?.withPreview(photos) ?: photos
+        publish { it.copy(recent = items) }
+    } else null
+
+    var resume = false
+    while (true) {
+        if (resume) publish {
+            it.copy(timelineLoading = true, timelineError = null, timelineFailedYears = emptySet())
+        }
+        val result = libraryRequest {
+            load(resume) { progress ->
+                ensureActive()
+                latest = progress
+                publish { it.withTimeline(progress, preview, finished = false) }
+            }
+        }
+        ensureActive()
+        if (result != null) latest = result
+        publish {
+            if (result == null) it.copy(timelineLoading = false, timelineError = "暂时无法读取完整图库")
+            else it.withTimeline(result, preview, finished = true)
+        }
+        if (result != null && result.failedYears.isEmpty()) {
+            previewJob?.cancel()
+            break
+        }
+        retries.receive()
+        resume = true
+    }
+}
+
+/** 只补索引里尚未读完的年份。重复 ID 保留时间线里的正式记录。 */
+private fun TimelineProgress.withPreview(preview: List<MediaItem>): List<MediaItem> {
+    val pending = preview.filter { it.dateTaken.year !in completedYears && it.dateTaken.year in years }
+    if (pending.isEmpty()) return items
+    return (items + pending).distinctBy { it.id }.sortedWith(
+        compareByDescending<MediaItem> { it.dateTaken }.thenByDescending { it.captureTime },
+    )
+}
+
 internal fun LibraryState.withTimeline(
     progress: TimelineProgress,
     preview: List<MediaItem>,
     finished: Boolean,
 ): LibraryState {
-    val pending = preview.filter { it.dateTaken.year !in progress.completedYears && it.dateTaken.year in progress.years }
-    val items = when {
-        progress.items.isEmpty() && !finished && progress.failedYears.isEmpty() -> recent
-        pending.isEmpty() -> progress.items
-        // 某年可能只读了一部分，首屏预览与这批数据会重叠。网格 key 不能重复。
-        else -> (progress.items + pending).distinctBy { it.id }.sortedWith(
-            compareByDescending<MediaItem> { it.dateTaken }.thenByDescending { it.captureTime },
-        )
-    }
+    // 主动刷新时可以沿用上一轮内容，直到第一批结果就绪。空索引则立即清空。
+    val keepPrevious = preview.isEmpty() && !finished && progress.years.isNotEmpty() &&
+        progress.items.isEmpty() && progress.failedYears.isEmpty()
     return copy(
-        recent = items,
+        recent = if (keepPrevious) recent else progress.withPreview(preview),
         timelineYears = progress.years,
         timelineLoadedYears = progress.completedYears,
         timelineFailedYears = progress.failedYears,

@@ -26,7 +26,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import com.nasphoto.tv.data.fn.FnOsTransport
 
 /** 本地调试地址 "raw/xxx" 映射到 res/raw；http(s) / file 等地址原样交给 ExoPlayer */
 fun resolveMediaUri(context: Context, url: String): Uri {
@@ -63,10 +62,11 @@ fun LivePhotoVideo(
     var failed by remember(url) { mutableStateOf(false) }
     if (failed) return
 
-    val exoPlayer = remember(url) {
+    val transport = LocalNasMedia.current.transport
+    val exoPlayer = remember(url, transport) {
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(
-                DefaultMediaSourceFactory(FnOsTransport.mediaDataSourceFactory(context)),
+                DefaultMediaSourceFactory(transport.mediaDataSourceFactory(context)),
             )
             .build()
             .apply {

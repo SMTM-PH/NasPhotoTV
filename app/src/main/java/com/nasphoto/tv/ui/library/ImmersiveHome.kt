@@ -95,7 +95,8 @@ internal fun ImmersiveHome(
     onSelect: (HomeCollection) -> Unit,
     lastZone: HomeFocusZone,
     onZoneChange: (HomeFocusZone) -> Unit,
-    onPlayCollection: (HomeCollection) -> Unit,
+    primaryPlays: Boolean,
+    onPrimaryAction: (HomeCollection) -> Unit,
     onOpenCollection: ((HomeCollection) -> Unit)?,
     secondaryLabel: String?,
     onSecondaryAction: () -> Unit,
@@ -213,10 +214,10 @@ internal fun ImmersiveHome(
                     Row(horizontalArrangement = Arrangement.spacedBy(TvDimen.SpaceM),
                         verticalAlignment = Alignment.CenterVertically) {
                         CinemaAction(
-                            label = "放映",
-                            icon = Icons.Outlined.PlayArrow,
+                            label = if (primaryPlays) "放映" else "查看",
+                            icon = if (primaryPlays) Icons.Outlined.PlayArrow else Icons.Outlined.Collections,
                             focusRequester = primaryRequester,
-                            onClick = { onPlayCollection(collection) },
+                            onClick = { onPrimaryAction(collection) },
                             onFocus = { onZoneChange(HomeFocusZone.OPEN) },
                             onUp = onUpFromActions,
                             onDown = onDownToStrip,
@@ -249,7 +250,7 @@ internal fun ImmersiveHome(
                                 onZoneChange(HomeFocusZone.STRIP)
                                 onSelect(media)
                             } },
-                            onConfirm = { (onOpenCollection ?: onPlayCollection)(media) },
+                            onConfirm = { (onOpenCollection ?: onPrimaryAction)(media) },
                             onUp = { primaryRequester.requestFocus() },
                             onDown = onDownFromStrip,
                             modifier = Modifier.width(thumbnailWidth).height(thumbnailHeight)

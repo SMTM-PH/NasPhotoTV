@@ -211,22 +211,16 @@ actor FnOsApi {
                 "file_name": stagedName
             ]]
         ])
-        let result: ExecResult
+        let result: Json
         do {
             // Do not retry a write after losing the response. The first notice may have succeeded.
-            result = try await execute(auth, path: "/p/api/v1/folder_view/upload/notice", params: [], body: json)
+            result = try await exchange(auth, path: "/p/api/v1/folder_view/upload/notice", params: [], body: json)
         } catch let refusal as FnOsHttpError where [400, 401, 403, 404, 413, 415, 422].contains(refusal.status) {
             throw refusal
         } catch {
             throw FnOsPhotoImportUncertain()
         }
-        guard result.code == 0 else { throw FnOsError("飞牛未能将照片加入相册（代码 \(result.code)）") }
-        guard let entry = result.data.array("list").first else { throw FnOsPhotoImportUncertain() }
-        if let error = entry.raw["error"], !(error is NSNull) {
-            let accepted = (error as? NSNumber)?.doubleValue == 0 ||
-                (error as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
-            guard accepted else { throw FnOsError("飞牛拒绝将上传的照片加入相册") }
-        }
+        try PhotoImportReceipt.validate(result, originalName: photo.name)
     }
 
     func close() {
@@ -329,7 +323,7 @@ actor FnOsApi {
             }
             switch result.code {
             case 401, 5001:
-                if authRetried { throw FnOsError("AccessToken 已失效，请重新登录") }
+                if authRetried { throw FnOsError("AccessToken 已失效，请重新登录", businessCode: result.code) }
                 authRetried = true
                 current = try await ensureSession(force: true)
 
@@ -346,6 +340,7 @@ actor FnOsApi {
                     result.message.isEmpty
                         ? "业务请求失败（code \(result.code)）"
                         : result.message,
+                    businessCode: result.code,
                 )
             }
         }
@@ -357,12 +352,12 @@ actor FnOsApi {
         let data: Json
     }
 
-    private func execute(
+    private func exchange(
         _ session: FnOsSession,
         path: String,
         params: [KeyValue],
         body: String?,
-    ) async throws -> ExecResult {
+    ) async throws -> Json {
         // session 只用于保证调用前已登录；AccessToken 由 FnOsTransport 统一注入
         _ = session
         let query = FnOsSigner.payload(params, mode: .encoded)
@@ -395,7 +390,16 @@ actor FnOsApi {
         guard let root = try? JSONSerialization.jsonObject(with: data) else {
             throw FnOsError("NAS 返回的不是 JSON")
         }
-        let json = Json(root)
+        return Json(root)
+    }
+
+    private func execute(
+        _ session: FnOsSession,
+        path: String,
+        params: [KeyValue],
+        body: String?,
+    ) async throws -> ExecResult {
+        let json = try await exchange(session, path: path, params: params, body: body)
         let code = json.raw["code"] != nil ? json.int("code", -1) : json.int("errno", -1)
         if code != 0 {
             let message = json.string("msg").isEmpty ? json.string("result") : json.string("msg")

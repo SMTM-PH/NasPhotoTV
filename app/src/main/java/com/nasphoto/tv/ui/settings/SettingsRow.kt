@@ -36,17 +36,20 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nasphoto.tv.data.MediaCache
 import com.nasphoto.tv.data.SettingsStore
+import com.nasphoto.tv.data.SlideshowMusic
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
 import com.nasphoto.tv.ui.theme.TvType
@@ -242,6 +245,7 @@ fun SettingsRow(
 // ---------------------------------------------------------------------------
 
 /** 值行显示的文字 */
+@Composable
 fun rowValueText(key: SettingsKey, store: SettingsStore, feedback: SettingsFeedback): String {
     if (key == SettingsKey.NAS_TEST) return nasResultText(feedback) ?: "开始测试"
     val s = store.screensaver
@@ -275,15 +279,17 @@ fun rowValueText(key: SettingsKey, store: SettingsStore, feedback: SettingsFeedb
         SettingsKey.SS_INTERVAL -> SettingsStore.formatInterval(s.photoIntervalSec)
         SettingsKey.SS_SLIDESHOW_INTERVAL -> SettingsStore.formatInterval(s.slideshowIntervalSec)
         SettingsKey.SS_SLIDESHOW_TRANSITION -> s.slideshowTransition.label
+        SettingsKey.PHOTO_QUALITY -> store.photoQuality.label
         SettingsKey.SS_CLOCK -> s.clockStyle.label
         SettingsKey.SS_BACKGROUND -> s.background.label
         SettingsKey.SS_MUSIC -> {
-            val st = SettingsStore.screensaver
-            if (!st.musicEnabled) "已关闭"
+            if (!s.musicEnabled) "已关闭"
             else {
-                val ctx = com.nasphoto.tv.data.AppContextHolder.context
-                val latest = ctx?.let { com.nasphoto.tv.data.SlideshowMusic.latest(it) }
-                latest?.name?.ifBlank { null } ?: "未上传"
+                val context = LocalContext.current
+                val track = remember(context, s.musicTrackName, feedback.musicVersion) {
+                    SlideshowMusic.selected(context, s.musicTrackName)
+                }
+                track?.title ?: if (s.musicTrackName == null) "选择配乐" else "曲目不可用"
             }
         }
 
@@ -293,11 +299,13 @@ fun rowValueText(key: SettingsKey, store: SettingsStore, feedback: SettingsFeedb
         SettingsKey.SS_ENABLED,
         SettingsKey.PB_AUTOPLAY,
         SettingsKey.PB_LOOP,
+        SettingsKey.PB_SHOW_PROGRESS,
         SettingsKey.ABOUT_UPDATE_AUTO,
         -> if (toggleState(key, store) == true) "开" else "关"
 
         SettingsKey.PB_PORTRAIT_FIT -> p.portraitFit.label
         SettingsKey.PB_ROTATION -> p.rotation.label
+        SettingsKey.PB_VIDEO_OUTPUT -> p.videoOutput.label
 
         SettingsKey.ABOUT_VERSION -> com.nasphoto.tv.BuildConfig.VERSION_NAME
         SettingsKey.ABOUT_UPDATE -> com.nasphoto.tv.data.AppUpdateState.actionLabel
@@ -331,6 +339,7 @@ fun toggleState(key: SettingsKey, store: SettingsStore): Boolean? {
         SettingsKey.SS_KEN_BURNS -> s.kenBurns
         SettingsKey.PB_AUTOPLAY -> p.autoPlayNext
         SettingsKey.PB_LOOP -> p.loopMode
+        SettingsKey.PB_SHOW_PROGRESS -> p.showProgressOnStart
         SettingsKey.ABOUT_UPDATE_AUTO -> store.update.autoCheck
         else -> null
     }

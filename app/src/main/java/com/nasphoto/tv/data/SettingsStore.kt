@@ -57,6 +57,15 @@ object SettingsStore {
     var playback: PlaybackSettings by mutableStateOf(defaultPlayback)
         private set
 
+    internal var photoQuality by mutableStateOf(ViewerPhotoQuality.ORIGINAL)
+        private set
+
+    /** 和全屏工具栏共用旧版偏好，升级时沿用上次成功切换的画质。 */
+    internal fun updatePhotoQuality(value: ViewerPhotoQuality) {
+        photoQuality = value
+        AppContextHolder.context?.let(value::save)
+    }
+
     var nas: NasConnection by mutableStateOf(defaultNas)
         private set
 
@@ -271,6 +280,7 @@ object SettingsStore {
     fun reset() {
         screensaver = defaultScreensaver
         playback = defaultPlayback
+        updatePhotoQuality(ViewerPhotoQuality.ORIGINAL)
         nas = defaultNas
         nasLatencyMs = null
         update = UpdateSettings()
@@ -426,6 +436,7 @@ object SettingsStore {
         e.putBoolean("ss_dim", screensaver.nightDim)
         e.putBoolean("ss_kenburns", screensaver.kenBurns)
         e.putBoolean("ss_music", screensaver.musicEnabled)
+        e.putString("ss_music_track", screensaver.musicTrackName)
         e.putFloat("ss_music_vol", screensaver.musicVolume)
         e.putString("display_owner_account", screensaver.displayOwnerAccountId)
         e.putStringSet("display_album_ids", screensaver.displayAlbumIds.toSet())
@@ -433,6 +444,8 @@ object SettingsStore {
         e.putBoolean("pb_loop", playback.loopMode)
         e.putString("pb_portrait_fit", playback.portraitFit.name)
         e.putString("pb_rotation", playback.rotation.name)
+        e.putString("pb_video_output", playback.videoOutput.name)
+        e.putBoolean("pb_show_progress_on_start", playback.showProgressOnStart)
         e.putBoolean("upd_auto", update.autoCheck)
         e.putString("upd_api", update.apiUrl)
         e.putString("upd_mirror", update.mirror)
@@ -458,6 +471,7 @@ object SettingsStore {
         // 外观偏好独立于其它设置；即使没有 NAS 存档也要先读回来。
         appearance = TvAppearance.fromStored(p.getString(TvAppearance.PREF_KEY, null))
         galleryColumns = p.getInt(GALLERY_COLUMNS_KEY, DEFAULT_GALLERY_COLUMNS).coerceIn(galleryColumnOptions)
+        AppContextHolder.context?.let { photoQuality = ViewerPhotoQuality.read(it) }
         if (!p.contains("ss_idle") && !p.contains("nas_host")) return
         val restoredAccounts = restoreAccounts(p)
         val storedActive = p.getString("nas_active", "") ?: ""
@@ -505,6 +519,7 @@ object SettingsStore {
             nightDim = p.getBoolean("ss_dim", true),
             kenBurns = p.getBoolean("ss_kenburns", true),
             musicEnabled = p.getBoolean("ss_music", true),
+            musicTrackName = p.getString("ss_music_track", null),
             musicVolume = p.getFloat("ss_music_vol", 0.7f),
             // 老版本未保存展示白名单：升级后先不授权，等用户逐相册选择。
             displayOwnerAccountId = p.getString("display_owner_account", "").orEmpty(),
@@ -521,6 +536,11 @@ object SettingsStore {
                 p.getString("pb_rotation", null),
                 defaultPlayback.rotation,
             ),
+            videoOutput = enumOrDefault(
+                p.getString("pb_video_output", null),
+                defaultPlayback.videoOutput,
+            ),
+            showProgressOnStart = p.getBoolean("pb_show_progress_on_start", defaultPlayback.showProgressOnStart),
         )
         update = UpdateSettings(
             autoCheck = p.getBoolean("upd_auto", true),

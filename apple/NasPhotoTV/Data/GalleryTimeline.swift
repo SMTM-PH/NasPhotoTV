@@ -1,5 +1,42 @@
 import Foundation
 
+/// 飞牛传来的拍摄时间只取当地公历日期，与时间线按日统计的口径一致。
+struct GalleryDate {
+    private let calendar: Calendar
+    private let formatter: DateFormatter
+
+    init(timeZone: TimeZone = .current) {
+        var local = Calendar(identifier: .gregorian)
+        local.timeZone = timeZone
+        calendar = local
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        self.formatter = formatter
+    }
+
+    func parse(_ raw: String) -> Date? {
+        let head = raw.trimmingCharacters(in: .whitespaces).prefix(10)
+        guard head.count == 10 else { return nil }
+        // 每页有数百条日期。常规格式直接拆分并验证，避免逐项调用 DateFormatter 解析。
+        let parts = head.split(omittingEmptySubsequences: false) { $0 == "-" || $0 == ":" }
+        if parts.count == 3, parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+           !head.contains("+"), let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]) {
+            let fields = DateComponents(year: year, month: month, day: day)
+            guard fields.isValidDate(in: calendar) else { return nil }
+            return calendar.date(from: fields)
+        }
+        return formatter.date(from: head.replacingOccurrences(of: ":", with: "-"))
+    }
+
+    func key(_ date: Date?) -> String {
+        guard let date else { return "" }
+        return formatter.string(from: date).replacingOccurrences(of: "-", with: ":")
+    }
+}
+
 struct GalleryYear: Identifiable, Equatable {
     let year: Int
     let days: [String: Int]

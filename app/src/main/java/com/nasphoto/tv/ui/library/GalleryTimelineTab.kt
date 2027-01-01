@@ -191,7 +191,7 @@ internal fun GalleryTimelineTab(
                                     onClick = {
                                         focusedMediaId = item.id
                                         focusedMediaIndex = index
-                                        openMedia(item, data.items, "图库", onOpenPhoto, onOpenVideo)
+                                        openMedia(item, data.items, "图库", onOpenPhoto, onOpenVideo, index)
                                     },
                                     onFocusChanged = { focused ->
                                         tileFocused = focused

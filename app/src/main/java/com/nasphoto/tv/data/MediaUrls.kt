@@ -33,6 +33,11 @@ internal fun photoStreamUrl(id: Long, size: String, uuid: String): String =
 internal fun videoStreamUrl(id: Long): String =
     if (id <= 0L) "" else "/p/api/v1/stream/v/$id"
 
+/** 有的记录只给 fileType，串流地址和打开方式必须使用同一判断。 */
+internal fun isVideoRecord(json: JSONObject): Boolean =
+    json.optString("category").equals("video", ignoreCase = true) ||
+        json.optString("fileType").equals("video", ignoreCase = true)
+
 /** 相对地址挂到 baseUrl 下（baseUrl 可能带反代子路径）。 */
 internal fun absoluteUrl(relative: String, baseUrl: String): String {
     if (relative.isBlank()) return ""
@@ -88,13 +93,11 @@ internal fun resolveMediaUrls(json: JSONObject, id: Long, baseUrl: String): Medi
     val originalUrl = field("originalUrl", "o", "originUrl")
     val videoUrl = field("videoUrl", "video")
 
-    val isVideo = json.optString("category").equals("video", ignoreCase = true) ||
-        json.optString("fileType").equals("video", ignoreCase = true)
     val fileName = firstNonBlank(json, "fileName", "name")
     val extension = fileName.substringAfterLast('.', "").uppercase()
     val isRaw = extension in RAW_EXTENSIONS
 
-    // 缩略图：优先服务端给的中尺寸；没有就用前端同款 stream/m
+    // 缩略图优先用服务端给的中尺寸，未提供预览地址时用 stream/s。
     val thumbRaw = mUrl
         .ifBlank { sUrl }
         .ifBlank { xsUrl }
@@ -103,13 +106,12 @@ internal fun resolveMediaUrls(json: JSONObject, id: Long, baseUrl: String): Medi
 
     // 大图：视频走视频流；RAW 用 NAS 生成的高清 JPG 预览；普通照片用原图
     val fullRaw = when {
-        isVideo -> videoUrl.ifBlank { videoStreamUrl(id) }
+        isVideoRecord(json) -> videoUrl.ifBlank { videoStreamUrl(id) }
         isRaw -> mUrl.ifBlank { sUrl }
             .ifBlank { originalUrl }
             .ifBlank { photoStreamUrl(id, "m", uuid) }
-        else -> originalUrl
-            .ifBlank { mUrl }
-            .ifBlank { photoStreamUrl(id, "o", uuid) }
+        // mUrl 是预览图。无法拼出原图地址时，再由下方的 thumbRaw 兜底。
+        else -> originalUrl.ifBlank { photoStreamUrl(id, "o", uuid) }
     }
 
     val thumbnailUrl = absoluteUrl(thumbRaw.ifBlank { fullRaw }, baseUrl)

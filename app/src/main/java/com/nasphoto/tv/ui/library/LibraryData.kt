@@ -228,6 +228,8 @@ internal fun orderedAlbums(albums: List<Album>, pinnedIds: List<String>): List<A
 /** 渐进加载、置顶或撤权后按 ID 恢复焦点，卡片失效时选择原位置附近的一项。 */
 internal inline fun <T> List<T>.restoreCardIndex(id: String?, fallback: Int, key: (T) -> String): Int {
     if (id != null) {
+        // 方向键移动时已有准确下标，只有插入、重排等导致 ID 变化时才需要遍历。
+        if (fallback in indices && key(this[fallback]) == id) return fallback
         val index = indexOfFirst { key(it) == id }
         if (index >= 0) return index
     }
@@ -343,10 +345,12 @@ fun openMedia(
     contextTitle: String,
     onOpenPhoto: (List<MediaItem>, Int, String) -> Unit,
     onOpenVideo: (List<MediaItem>, Int, String) -> Unit,
+    indexHint: Int = 0,
 ) {
-    // 用 id 定位，避免调用方传入的 index 与列表不一致
+    // 先校验卡片下标，批次更新后下标失效时再按 ID 定位。
     val list = if (items.isEmpty()) listOf(item) else items
-    val idx = list.indexOfFirst { it.id == item.id }.let { if (it >= 0) it else 0 }
+    val idx = if (list.getOrNull(indexHint)?.id == item.id) indexHint
+    else list.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
     if (item.type == MediaType.VIDEO) onOpenVideo(list, idx, contextTitle) else onOpenPhoto(list, idx, contextTitle)
 }
 

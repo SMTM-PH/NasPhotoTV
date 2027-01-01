@@ -3,7 +3,7 @@
 > Android TV 版的 **原生 tvOS 重写**（Swift + SwiftUI）。与 Android 端共用同一套飞牛 fnOS 私有协议，
 > 在 Apple TV 上直连 NAS 看照片，并把电视变成电子相框（屏保）。
 
-- 当前开发版本：`1.2.15`（build 21），同步 Android TV 1.2.15 的画册、地点、回忆、手机传图和设置体验。
+- 当前工程版本为 `1.2.18`（build 24）。本版新增首页排序、照片画质、随机转场、内置配乐与视频调节。构建时请保留仓库中的 `app/src/main/res/raw/slide_*.m4a`，Xcode 会直接打包这两首曲目。
 - 同步内容：按目录补齐媒体地址与封面，幻灯片保留上一张直到下一张就绪，屏保叠化，视频按实际呈现尺寸判断方向并支持四档手动旋转。tvOS 已有分层目录和可滚动网格。
 - 工程：`apple/NasPhotoTV.xcodeproj`（SwiftUI，tvOS 17.0+，Bundle ID `com.nasphoto.tv.apple`）
 - 此前版本实测：在 Apple TV 4K（tvOS 27.2）模拟器连接真实 NAS，全库 5,294 项与统计一致，覆盖 11 个年份。目录接口实测 156 个目录、最深 8 层，其中一个深层目录含 19 项媒体。真机签名和播放仍待验证。
@@ -31,17 +31,22 @@
 | 手机扫码传图 | ✅ | 同局域网扫码后上传原始文件到飞牛相册默认文件夹。电视分别显示已接收、保存中、已入库、待核对或失败，入库成功后显示预览 |
 | 外观和设置预览 | ✅ | 浅色、深色和跟随系统。设置按功能分组，右侧预览放映转场和屏保 |
 | 收藏 | ✅ | NAS `isCollect` ∪ 本地 `FavoritesStore`（按 NAS 地址和账号分区），看图页可切换 |
-| 视频播放 | ✅ | AVPlayer 自建控制条，支持 ±10 秒、自动连播、循环、竖屏适配和四档旋转。失败可原地重试、跳到下一条或返回 |
+| 首页与优先级 | ✅ | 「设置 → 外观 → 自定义首页」中按确认显示或隐藏，左右移动顺序，保存后优先打开第一栏。按 NAS 和账号保存，设置入口常驻 |
+| 视频播放 | ✅ | AVPlayer 支持 ±10 秒、自动连播、循环、竖屏适配和四档旋转。↑ 显隐控制条，↓ 调进度、倍速和片源支持的清晰度，确认应用、返回取消。HLS 选择分辨率上限，实际画质由系统决定 |
 | 实况照片按需播放 | ✅ | 静音、播一次、角标 `LIVE · 实况`、提示 `实况播放中 · 播完自动回到静态` |
-| 全屏看图增强 | ✅ | 2× 放大 + ±0.5 平移、全景 0.33 步长巡览（贴边翻页）、5s 幻灯片预加载下一张并跳过视频、工具条 5 chip、胶片条、信息 HUD |
+| 全屏看图增强 | ✅ | ↓ 调出工具条切换原图或缩略图。支持放大、全景平移、胶片条和信息浮层，幻灯片预加载下一张并跳过视频 |
 | 屏保 | ✅ | 5 种时钟样式（←→ 切换）、日期、夜间调暗、Ken Burns、已授权的客厅展示相册、预加载与叠化 |
-| 屏保背景音乐 + 手机上传 | ✅ | 面板打开期间启动 8899–8908 本地 HTTP 服务（token 路径鉴权、`/upload?name=`、`/list`），AVAudioPlayer 单曲循环 |
+| 幻灯片与屏保配乐 | ✅ | 「设置 → 音乐 → 选择配乐与试听」中选择「晨光」「微风」或「最新上传」。进入手机上传后启动本地服务，离开上传页时关闭 |
 | 访问码（访问控制网关） | ✅ | `/access_code_verify` + `x-access-code`，HTTP 401 自动重试 |
-| 设置页 | ✅ | 待机档位 `[30,60,120,300,600,1800]`、停留档位 `[5,10,15,30,60]`、时钟样式、播放、音乐、关于 |
+| 设置页 | ✅ | 「放映与视频」可选照片画质、转场、停留时间（3、5、10、15、30、60 秒）和开播显示进度。随机转场每轮打乱五种动效，避免连续重复 |
 | 年 → 月 → 日三级下钻 | ✅ | 进入具体日期查看当天媒体 |
 | 展示相册 / 极光背景 / 农历 | ✅ | 设置可选屏保相册、预览和显示农历。无照片时显示极光背景 |
 | HTTP(S) 反代地址 | ✅ | 地址栏支持完整 URL 和子路径。URL 显式端口优先 |
 | 多账号切换 / 在线安装更新 | ⬜ | tvOS 保留单账号，版本更新通过 Apple 分发 |
+
+### 手机传图中断后继续
+
+保持电视接收页打开。在手机原网页点「从这张重试」，已确认的照片会跳过。遇到「入库待核对」时，先查看飞牛相册。若照片已在相册中，点「已核对入库，继续下一张」。只有确认照片未入库后才选择重传。重新扫码、刷新网页或重新选图会开始新一批上传，请先核对上一批的结果。
 
 ### 查找、重试与展示范围
 
@@ -112,25 +117,52 @@ xcrun simctl launch booted com.nasphoto.tv.apple
 
 ### 本地分页与年份检查
 
-在仓库根目录执行以下命令。使用合成响应检查分页、数量、跨页重复、批次续读、年份优先级、筛选与过期结果隔离，全程无需 NAS。
+在仓库根目录执行以下命令。使用合成响应检查分页、数量、跨页重复、批次续读、年份优先级、筛选、过期结果隔离及家庭回顾授权变化，全程无需 NAS。
 
 ```bash
 check_dir="$(mktemp -d)"
 swiftc apple/NasPhotoTV/Core/Json.swift \
-  apple/NasPhotoTV/Data/{Models,GalleryFilter,GalleryTimeline,AlbumPaging}.swift \
+  apple/NasPhotoTV/Data/{Models,GalleryFilter,GalleryTimeline,AlbumPaging,FamilyReview}.swift \
   apple/Tests/ProgressiveLibraryTests.swift -o "$check_dir/check" && "$check_dir/check"
 ```
 
-真机与真实 NAS 验收按 [A-01 至 Y-03](../docs/acceptance.md) 单独记录。
+### 本地首页和播放检查
+
+在 macOS 的仓库根目录执行。照片测试也可以把资源目录换成已构建的模拟器 `.app` 目录，验证两首内置配乐均可读取。视频测试默认检查调节逻辑。给 `"$check_dir/player"` 传入一份时长 30 秒、默认轨 1280×720、第二轨 640×360 的双轨 AVC MP4 路径，可进一步验证 AVPlayer 的播放、暂停、切轨和恢复。
+
+```bash
+check_dir="$(mktemp -d)"
+swiftc apple/NasPhotoTV/Data/HomeLayout.swift apple/Tests/HomeLayoutTests.swift \
+  -o "$check_dir/home" && "$check_dir/home"
+swiftc apple/NasPhotoTV/Data/{Models,Slideshow}.swift apple/Tests/PhotoPresentationTests.swift \
+  -o "$check_dir/slides" && "$check_dir/slides" app/src/main/res/raw
+swiftc apple/NasPhotoTV/UI/VideoPlayerView.swift apple/Tests/VideoPlaybackTests.swift \
+  -o "$check_dir/player" && "$check_dir/player"
+```
+
+### 本地传图检查
+
+在 macOS 的仓库根目录执行。脚本通过回环地址和 JavaScriptCore 验证手机上传页、回执判定、同一批照片断网重试和旧链接失效。使用合成输入，无需 NAS。
+
+```bash
+check_dir="$(mktemp -d)"
+swiftc apple/NasPhotoTV/Core/{Json,FnOsCrypto}.swift \
+  apple/NasPhotoTV/Data/{FnOsPhotoTransfer,MusicStore}.swift \
+  apple/Tests/PhonePhotoTransferTests.swift -o "$check_dir/transfer" && "$check_dir/transfer"
+```
+
+真机与真实 NAS 验收按[双端验收清单](../docs/acceptance.md)单独记录。
 
 ### Release 与真机分发
 
-[上次发布的 GitHub tvOS 1.2.8 预览版](https://github.com/SMTM-PH/NasPhotoTV/releases/tag/tvos-v1.2.8)
-提供模拟器安装包和未签名真机归档。将模拟器 ZIP 解压后，用 `xcrun simctl install <模拟器 UDID> NasPhotoTV.app` 安装。
+[1.2.18 统一发布页](https://github.com/SMTM-PH/NasPhotoTV/releases/tag/v1.2.18) 提供两个 tvOS 附件。
+
+- [模拟器包](https://github.com/SMTM-PH/NasPhotoTV/releases/download/v1.2.18/NasPhotoTV-1.2.18-tvOS-simulator.zip)解压后，启动 Xcode 的 Apple TV 模拟器，执行 `xcrun simctl install <模拟器 UDID> NasPhotoTV.app`。
+- [未签名真机归档](https://github.com/SMTM-PH/NasPhotoTV/releases/download/v1.2.18/NasPhotoTV-1.2.18-tvOS-unsigned-xcarchive.zip)供开发者在 Xcode 中签名和导出。Apple TV 无法直接安装该 ZIP。
 
 真机分发需在 Xcode **Settings → Accounts** 登录 Apple Developer 团队，再在 **Signing & Capabilities** 指定团队。
 在 Xcode 选择 **Any tvOS Device** 后执行 **Product → Archive**。通过 Organizer 的 **Distribute App** 上传 App Store Connect / TestFlight，或用 **Release Testing** 导出供已注册 Apple TV 使用的 IPA。
-本轮尝试签名时 Xcode 报告团队账户不可用、缺少匹配 `com.nasphoto.tv.apple` 的 tvOS provisioning profile。
+正式签名需要匹配 `com.nasphoto.tv.apple` 的 tvOS 描述文件。使用自有标识符时，请从源码重新构建。
 [Apple 真机分发文档](https://developer.apple.com/documentation/xcode/distributing-your-app-to-registered-devices/)
 
 ## 4. fnOS 协议要点（与 Android 端严格对齐）

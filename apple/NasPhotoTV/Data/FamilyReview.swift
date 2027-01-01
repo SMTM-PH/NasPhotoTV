@@ -2,6 +2,8 @@ import Foundation
 
 struct FamilyReview: Identifiable {
     let id: String
+    // 焦点 ID 跨刷新保持不变，播放请求只能引用本次核验后生成的卡片。
+    let playbackID = UUID()
     let title: String
     let items: [MediaItem]
 

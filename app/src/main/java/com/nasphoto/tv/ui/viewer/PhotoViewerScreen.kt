@@ -11,13 +11,13 @@ import com.nasphoto.tv.ui.common.SlideshowMusicEffect
 import com.nasphoto.tv.data.SettingsStore
 import com.nasphoto.tv.data.SlideshowProfile
 import com.nasphoto.tv.data.SlideshowProfile.Frame
+import com.nasphoto.tv.data.ViewerPhotoQuality
 import com.nasphoto.tv.data.model.ScreensaverSettings.SlideshowTransition
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
@@ -92,7 +92,9 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.request.ImageRequest
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import coil.request.SuccessResult
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
@@ -101,12 +103,15 @@ import com.nasphoto.tv.data.model.pixelSize
 import com.nasphoto.tv.ui.common.LivePhotoVideo
 import com.nasphoto.tv.ui.common.MediaImage
 import com.nasphoto.tv.ui.common.MediaPlaceholder
+import com.nasphoto.tv.ui.common.LocalNasMedia
 import com.nasphoto.tv.ui.common.NasImageLoader
 import com.nasphoto.tv.ui.theme.NasPhotoTvTheme
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
 import com.nasphoto.tv.ui.theme.TvType
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.LocalDate
 
@@ -152,20 +157,29 @@ private val ChromeScrim = Brush.verticalGradient(
     1.0f to Color(0xFF06131E),
 )
 
-private data class PageRequest(val index: Int, val item: MediaItem, val direction: Int)
+private data class PageRequest(
+    val index: Int,
+    val item: MediaItem,
+    val direction: Int,
+    val quality: ViewerPhotoQuality,
+)
 
-private data class StageFrame(val item: MediaItem, val image: Drawable? = null)
+private data class StageFrame(
+    val item: MediaItem,
+    val quality: ViewerPhotoQuality,
+    val motion: SlideshowTransition,
+    val image: Drawable? = null,
+)
 
 /** 保留解码结果供舞台直接绘制，即使这张图超过 Coil 的内存缓存额度。 */
-private suspend fun decodeStageImage(context: Context, item: MediaItem): Drawable? {
+private suspend fun decodeStageImage(context: Context, media: NasImageLoader, item: MediaItem): Drawable? {
     if (item.url.isBlank()) return null
     val target = if (item.isPanoramaPhoto()) PanoramaTargetWidth else FullScreenTargetWidth
-    val request = ImageRequest.Builder(context)
-        .data(item.url)
+    val request = media.request(context, item.url)
         .size(target)
         .build()
     return withTimeoutOrNull(PhotoLoadTimeoutMs) {
-        (NasImageLoader.get(context).execute(request) as? SuccessResult)?.drawable
+        (media.get(context).execute(request) as? SuccessResult)?.drawable
     }
 }
 
@@ -257,11 +271,37 @@ fun PhotoViewerScreen(
     var loadingPage by remember { mutableStateOf<PageRequest?>(null) }
     var pageError by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
+    val media = LocalNasMedia.current
+    val quality = SettingsStore.photoQuality
+    val transitions = remember(slideshowSettings.transition) { SlideshowTransitions(slideshowSettings.transition) }
 
-    fun showPage(request: PageRequest, decodedImage: Drawable? = null) {
+    fun showPage(
+        request: PageRequest,
+        decodedImage: Drawable? = null,
+        motion: SlideshowTransition = slideshowSettings.transition,
+    ) {
         failedPage = null
-        preparedFrame = StageFrame(request.item, decodedImage)
+        if (request.quality != quality) SettingsStore.updatePhotoQuality(request.quality)
+        preparedFrame = StageFrame(request.item, request.quality, motion, decodedImage)
         state.showPage(request.index, request.direction)
+    }
+
+    // 复用翻页的解码与超时逻辑。切换失败保留当前画面和原来的偏好。
+    fun toggleQuality() {
+        val item = state.current ?: return
+        state.pauseSlideshow()
+        failedPage = null
+        pageError = null
+        val next = quality.other()
+        if (item.thumbnailUrl == item.url) {
+            // RAW 的两个地址可能是同一张 NAS 预览，避免重复解码。
+            pendingPage = null
+            preparedFrame = preparedFrame?.takeIf { it.item == item }?.copy(quality = next)
+            SettingsStore.updatePhotoQuality(next)
+            pageError = "这张照片只有一种画质，后续优先使用${next.label}"
+        } else {
+            pendingPage = if (pendingPage?.quality == next) null else PageRequest(state.index, item, 0, next)
+        }
     }
 
     fun requestPage(index: Int, direction: Int) {
@@ -273,7 +313,7 @@ fun PhotoViewerScreen(
             pendingPage = null
             return
         }
-        val request = PageRequest(index, item, direction)
+        val request = PageRequest(index, item, direction, quality)
         if (item.type == MediaType.PHOTO) {
             pendingPage = request
         } else {
@@ -299,15 +339,17 @@ fun PhotoViewerScreen(
             pendingPage = null
             return@LaunchedEffect
         }
-        val image = decodeStageImage(context, request.item)
+        val image = decodeStageImage(context, media, request.quality.forDisplay(request.item))
         if (pendingPage != request || state.slideshowPlaying) return@LaunchedEffect
         pendingPage = null
         if (state.items.getOrNull(request.index) != request.item) return@LaunchedEffect
         if (image != null) {
             showPage(request, image)
+        } else if (request.quality != quality) {
+            pageError = "暂时无法读取${request.quality.label}，已保留当前画质"
         } else {
             failedPage = request
-            pageError = "这张照片暂时无法读取"
+            pageError = "这张照片的${quality.label}暂时无法读取"
         }
     }
     LaunchedEffect(pendingPage) {
@@ -345,19 +387,16 @@ fun PhotoViewerScreen(
         if (!inToolbar && !state.infoExpanded) state.hideChromeIfIdle()
     }
 
-    // 解码成功才换页。失败留在当前照片，下一轮从失败项之后继续找。
-    LaunchedEffect(state.slideshowPlaying, slideshowIntervalMs) {
+    // Home 只取消当前轮计时和解码，保留播放意图。回到前台后从当前照片重新计满一个间隔。
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, state.slideshowPlaying, slideshowIntervalMs, quality, transitions) {
         if (!state.slideshowPlaying) return@LaunchedEffect
-        var cursor = state.index
-        while (true) {
-            delay(slideshowIntervalMs.toLong())
-            val index = state.nextPhotoIndex(after = cursor) ?: continue
-            cursor = index
-            if (index == state.index) continue
-            val item = state.items.getOrNull(index) ?: continue
-            val image = decodeStageImage(context, item) ?: continue
-            if (state.slideshowPlaying && state.items.getOrNull(index) == item) {
-                showPage(PageRequest(index, item, direction = 1), image)
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            state.runSlideshow(
+                intervalMs = slideshowIntervalMs.toLong(),
+                decode = { item -> decodeStageImage(context, media, quality.forDisplay(item)) },
+            ) { index, item, image ->
+                showPage(PageRequest(index, item, direction = 1, quality = quality), image, transitions.next())
             }
         }
     }
@@ -402,14 +441,15 @@ fun PhotoViewerScreen(
             // 动画期间每一帧都有自己的媒体项和已解码图像，独立于正在变化的索引。
             AnimatedContent(
                 targetState = state.current?.let { item ->
-                    preparedFrame?.takeIf { it.item == item } ?: StageFrame(item)
+                    preparedFrame?.takeIf { it.item == item && it.quality == quality }
+                        ?: StageFrame(item, quality, slideshowSettings.transition)
                 },
                 // 固定成屏幕大小：AnimatedContent 默认按内容测量，全景舞台比屏幕宽时
                 // 会把整个 Stage 撑大，舞台内的坐标随之偏移。
                 modifier = Modifier.fillMaxSize(),
                 transitionSpec = {
                     if (state.slideshowPlaying) {
-                        slideshowTransition(slideshowSettings.transition)
+                        slideshowTransition(targetState?.motion ?: slideshowSettings.transition)
                     } else {
                         // 手动翻页：按切换方向从左右滑入滑出 + 淡入
                         val d = if (state.direction >= 0) 1 else -1
@@ -439,18 +479,18 @@ fun PhotoViewerScreen(
                 SlideshowPhotoFrame(photoFrame, aspectRatio, Modifier.fillMaxSize()) {
                     ShowcaseZoom(
                         enabled = state.slideshowPlaying && !state.zoomed &&
-                            slideshowSettings.transition == SlideshowTransition.SHOWCASE,
+                            frame.motion == SlideshowTransition.SHOWCASE,
                         key = item.id,
                         intervalMs = slideshowIntervalMs,
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         StageContent(
-                            item = item,
+                            item = remember(item, frame.quality) { frame.quality.forDisplay(item) },
                             decodedImage = frame.image,
                             onDecoded = if (photoFrame != Frame.NONE && frame.image == null) {
                                 { drawable ->
                                     if (state.slideshowPlaying && state.current == item) {
-                                        preparedFrame = StageFrame(item, drawable)
+                                        preparedFrame = frame.copy(image = drawable)
                                     }
                                 }
                             } else {
@@ -542,6 +582,10 @@ fun PhotoViewerScreen(
                 ) {
                     ViewerToolBar(
                         state = state,
+                        photoQualityLabel = pendingPage?.quality?.takeIf { it != quality }?.let {
+                            "切换${it.label}…"
+                        } ?: "画质 · ${quality.label}",
+                        onTogglePhotoQuality = ::toggleQuality,
                         onToggleInfo = { state.pauseSlideshow(); state.toggleInfo() },
                         onToggleStar = { state.toggleStar() },
                         onToggleSlideshow = {
@@ -960,13 +1004,36 @@ private fun SlideshowIndicator(state: PhotoViewerState, intervalMs: Int, modifie
     }
 }
 
+/** 解码成功才换页。失败留在当前照片，下一轮从失败项之后继续找。 */
+internal suspend fun <T : Any> PhotoViewerState.runSlideshow(
+    intervalMs: Long,
+    decode: suspend (MediaItem) -> T?,
+    onReady: (Int, MediaItem, T) -> Unit,
+) {
+    var cursor = index
+    while (slideshowPlaying) {
+        delay(intervalMs)
+        if (!slideshowPlaying) return
+        val next = nextPhotoIndex(after = cursor) ?: continue
+        cursor = next
+        if (next == index) continue
+        val item = items.getOrNull(next) ?: continue
+        val image = decode(item) ?: continue
+        currentCoroutineContext().ensureActive()
+        if (slideshowPlaying && items.getOrNull(next) == item) onReady(next, item, image)
+    }
+}
+
 @Composable
 private fun SlideshowProgressBar(intervalMs: Int) {
     val progress = remember { Animatable(0f) }
-    LaunchedEffect(intervalMs) {
-        while (true) {
-            progress.snapTo(0f)
-            progress.animateTo(1f, tween(intervalMs, easing = LinearEasing))
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, intervalMs) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                progress.snapTo(0f)
+                progress.animateTo(1f, tween(intervalMs, easing = LinearEasing))
+            }
         }
     }
     Spacer(Modifier.width(TvDimen.SpaceS))

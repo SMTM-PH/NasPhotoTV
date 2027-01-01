@@ -355,7 +355,7 @@ data class ScreensaverSettings(
     val nightDim: Boolean = true,
     /** Ken Burns 缓慢推拉动画 */
     val kenBurns: Boolean = true,
-    /** 幻灯片 / 屏保播放时循环播放手机上传的背景音乐 */
+    /** 幻灯片和屏保是否循环播放所选背景音乐 */
     val musicEnabled: Boolean = true,
     /** 背景音乐音量 0f..1f */
     val musicVolume: Float = 0.7f,
@@ -365,6 +365,8 @@ data class ScreensaverSettings(
     val displayAlbumIds: Set<String> = emptySet(),
     val slideshowIntervalSec: Int = 5,
     val slideshowTransition: SlideshowTransition = SlideshowTransition.SHOWCASE,
+    /** 空值沿用最新上传的曲目，未上传时保持安静。 */
+    val musicTrackName: String? = null,
 ) {
     val needsPhotoPool: Boolean
         get() = mode != Mode.CLOCK || background == BackgroundStyle.PHOTO
@@ -373,6 +375,10 @@ data class ScreensaverSettings(
         SHOWCASE("叠化并缓慢推近"),
         DISSOLVE("叠化"),
         CUT("直接切换"),
+        SLIDE("横向推移"),
+        LIFT("向上揭幕"),
+        ZOOM("镜头拉远"),
+        RANDOM("随机变化"),
     }
 
     enum class Mode(val label: String) {
@@ -437,7 +443,16 @@ data class PlaybackSettings(
     val portraitFit: PortraitFit = PortraitFit.AUTO,
     /** 视频画面默认旋转角度；播放器里按 MENU 可临时覆盖当前这一条 */
     val rotation: VideoRotation = VideoRotation.NONE,
+    /** 这台电视的首选视频输出方式，单条播放时可临时覆盖。 */
+    val videoOutput: VideoOutput = VideoOutput.STANDARD,
+    /** 开播和换片时短暂显示标题和进度，关闭后仍可用遥控器调出。 */
+    val showProgressOnStart: Boolean = true,
 )
+
+enum class VideoOutput(val label: String) {
+    STANDARD("标准"),
+    COMPATIBLE("兼容"),
+}
 
 /**
  * 竖屏视频的画面适配方式。

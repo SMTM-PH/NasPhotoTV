@@ -18,13 +18,14 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -119,6 +120,7 @@ internal class FnOsException(
     cause: Throwable? = null,
     /** 非 null = 这是网关层（nginx）返回的 HTTP 错误，不是业务 JSON 里的 code */
     val httpStatus: Int? = null,
+    val businessCode: Int? = null,
 ) : Exception(message, cause)
 
 /**
@@ -132,6 +134,12 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val loginMutex = Mutex()
+    internal val transport = FnOsTransport()
+    private val requestIds = FnOsReqId()
+
+    private fun checkOpen() {
+        if (!scope.isActive) throw FnOsException("NAS 会话已关闭")
+    }
 
     @Volatile
     private var session: FnOsSession? = null
@@ -219,23 +227,28 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
                 .header("Trim-Flags", "1")
                 .post(multipart)
                 .build()
-            FnOsTransport.uploadClient.newCall(request).execute().use { response ->
+            transport.uploadClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw FnOsException("飞牛拒绝保存照片（HTTP ${response.code}）")
             }
         }
 
     /** 入库不能自动重发。收到业务结果前断开时，照片可能已进入相册。 */
-    internal suspend fun postUploadNotice(path: String, body: JSONObject): JSONObject = withContext(Dispatchers.IO) {
+    internal suspend fun postUploadNotice(
+        path: String,
+        body: JSONObject,
+        onImportStarting: suspend () -> Unit,
+    ): JSONObject = withContext(Dispatchers.IO) {
         val session = ensureSession(force = false)
-        val result = try {
-            execute(session, path, emptyList(), body.toString(), FnOsTransport.uploadClient)
+        // 等待登录期间发生取消时，原图仍然可以安全重试。
+        onImportStarting()
+        try {
+            val request = signedRequest(session, path, emptyList(), body.toString())
+            transport.uploadClient.newCall(request).execute().use(::decodeJson)
         } catch (error: Exception) {
             if (error is kotlinx.coroutines.CancellationException) throw error
             if (error is FnOsException && error.httpStatus in setOf(400, 401, 403, 404, 413, 415, 422)) throw error
             throw FnOsPhotoImportUncertain(error)
         }
-        if (result.code != 0) throw FnOsException("飞牛未能将照片加入所选文件夹（代码 ${result.code}）")
-        result.data
     }
 
     private suspend fun requestJson(
@@ -263,7 +276,7 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
                 }
                 when {
                     result.code == 401 || result.code == 5001 -> {
-                        if (authRetried) throw FnOsException("AccessToken 已失效，请重新登录")
+                        if (authRetried) throw FnOsException("AccessToken 已失效，请重新登录", businessCode = result.code)
                         authRetried = true
                         current = ensureSession(force = true)
                     }
@@ -276,6 +289,7 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
 
                     result.code != 0 -> throw FnOsException(
                         result.message.ifBlank { "业务请求失败（code ${result.code}）" },
+                        businessCode = result.code,
                     )
 
                     else -> return@withContext result.data
@@ -285,28 +299,47 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
             JSONObject()
         }
 
+    @Synchronized
     override fun close() {
-        pingJob?.cancel()
-        runCatching { socket?.close(1000, "bye") }
+        scope.cancel()
+        transport.close()
+        handshakeInbox?.close(FnOsException("NAS 会话已关闭"))
+        socket?.cancel()
         socket = null
         session = null
         pendingTwoFactor = null
         handshakeInbox = null
-        scope.cancel()
     }
 
     // ------------------------------------------------------------------ 请求
 
-    private fun execute(
+    private suspend fun execute(
         session: FnOsSession,
         path: String,
         params: List<Pair<String, String>>,
         requestBody: String?,
-        client: OkHttpClient = FnOsTransport.client,
     ): ApiResult {
-        // session 只用于保证调用前已登录；AccessToken 由 FnOsTransport 拦截器统一注入
-        @Suppress("UNUSED_EXPRESSION")
-        session
+        val request = signedRequest(session, path, params, requestBody)
+        val json = transport.client.newCall(request).readCancellable(::decodeJson)
+        val code = if (json.has("code")) json.optInt("code") else json.optInt("errno", -1)
+        if (code != 0) {
+            return ApiResult(code, json.optString("msg").ifBlank { json.optString("result") })
+        }
+        // 智能分类在部分 fnOS 版本里直接返回 data 数组，统一包装为 list。
+        val data = when (val value = json.opt("data")) {
+            is JSONObject -> value
+            is JSONArray -> JSONObject().put("list", value)
+            else -> JSONObject()
+        }
+        return ApiResult(0, "", data)
+    }
+
+    private fun signedRequest(
+        session: FnOsSession,
+        path: String,
+        params: List<Pair<String, String>>,
+        requestBody: String?,
+    ): Request {
         val query = FnOsSigner.payload(params, SignMode.ENCODED)
         // basePath 只在传输层拼接；签名仍用原始业务路径（见 FnOsAccess 注释）
         val url = access.url(path) + if (query.isEmpty()) "" else "?$query"
@@ -318,39 +351,30 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
             } else {
                 FnOsSigner.authJsonHeader(path, requestBody)
             })
-        val request = if (requestBody == null) {
+        return if (requestBody == null) {
             builder.get().build()
         } else {
             builder.post(requestBody.toRequestBody("application/json; charset=utf-8".toMediaType())).build()
         }
-        client.newCall(request).execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw FnOsException(
-                    if (response.code == 401) "访问码已失效或未通过校验（HTTP 401）"
-                    else "NAS 返回 HTTP ${response.code}",
-                    httpStatus = response.code,
-                )
-            }
-            val json = runCatching { JSONObject(body) }
-                .getOrElse { throw FnOsException("NAS 返回的不是 JSON") }
-            val code = if (json.has("code")) json.optInt("code") else json.optInt("errno", -1)
-            if (code != 0) {
-                return ApiResult(code, json.optString("msg").ifBlank { json.optString("result") })
-            }
-            // 智能分类在部分 fnOS 版本里直接返回 data 数组，统一包装为 list。
-            val data = when (val value = json.opt("data")) {
-                is JSONObject -> value
-                is JSONArray -> JSONObject().put("list", value)
-                else -> JSONObject()
-            }
-            return ApiResult(0, "", data)
+    }
+
+    private fun decodeJson(response: Response): JSONObject {
+        val body = response.body?.string().orEmpty()
+        if (!response.isSuccessful) {
+            throw FnOsException(
+                if (response.code == 401) "访问码已失效或未通过校验（HTTP 401）"
+                else "NAS 返回 HTTP ${response.code}",
+                httpStatus = response.code,
+            )
         }
+        return runCatching { JSONObject(body) }
+            .getOrElse { throw FnOsException("NAS 返回的不是 JSON") }
     }
 
     // ------------------------------------------------------------------ 登录
 
     private suspend fun ensureSession(force: Boolean): FnOsSession = loginMutex.withLock {
+        checkOpen()
         // 卡在两步验证时不能重新登录：那会丢掉服务端下发的临时凭证和当前连接。
         pendingTwoFactor?.let { throw FnOsTwoFactorRequired(it.challenge) }
         if (!force) session?.let { return@withLock it }
@@ -362,42 +386,55 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
         if (access.accessCode.isNotBlank()) verifyAccessCode()
 
         val newSession = withContext(Dispatchers.IO) { performLogin() }
-        session = newSession
-        FnOsTransport.token = newSession.token
-        startPing()
+        publishSession(newSession)
         newSession
+    }
+
+    // close 可能在网络返回与写入会话之间发生，尤其是切换账号或退出连接测试时。
+    @Synchronized
+    private fun publishSession(newSession: FnOsSession) {
+        checkOpen()
+        session = newSession
+        transport.token = newSession.token
+        pendingTwoFactor = null
+        handshakeInbox = null
+        startPing()
     }
 
     /** 必须在 IO 上调用 */
     private suspend fun performLogin(): FnOsSession {
-        FnOsReqId.reset()
+        requestIds.reset()
         val inbox = Channel<JSONObject>(Channel.UNLIMITED)
-        handshakeInbox = inbox
 
         val listener = object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
-                runCatching { JSONObject(text) }.getOrNull()?.let { handshakeInbox?.trySend(it) }
+                if (handshakeInbox === inbox) runCatching { JSONObject(text) }.getOrNull()?.let { inbox.trySend(it) }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                handshakeInbox?.close(t)
-                if (socket === webSocket) {
-                    socket = null
-                    session = null
+                inbox.close(t)
+                synchronized(this@FnOsApi) {
+                    if (socket === webSocket) {
+                        socket = null
+                        session = null
+                    }
                 }
             }
         }
 
-        val ws = FnOsTransport.client.newWebSocket(
-            Request.Builder().url(access.wsUrl).build(),
-            listener,
-        )
-        socket = ws
+        val ws = synchronized(this) {
+            checkOpen()
+            handshakeInbox = inbox
+            transport.client.newWebSocket(
+                Request.Builder().url(access.wsUrl).build(),
+                listener,
+            ).also { socket = it }
+        }
 
         try {
             val hello = request(
                 inbox,
-                JSONObject().put("req", "util.crypto.getRSAPub").put("reqid", FnOsReqId.next()),
+                JSONObject().put("req", "util.crypto.getRSAPub").put("reqid", requestIds.next()),
             )
             val helloErrno = hello.optInt("errno", 0)
             if (helloErrno != 0) throw FnOsException("登录握手被拒绝（errno $helloErrno）")
@@ -410,7 +447,7 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
             val did = FnOsDeviceId.get()
             val payload = JSONObject()
                 .put("req", "user.login")
-                .put("reqid", FnOsReqId.next())
+                .put("reqid", requestIds.next())
                 .put("si", si)
                 .put("user", access.username)
                 .put("password", access.password)
@@ -426,7 +463,7 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
 
             when (val outcome = classifyLoginReply(reply)) {
                 is FnOsLoginReply.Success -> {
-                    FnOsReqId.setBackId(reply.optString("backId"))
+                    requestIds.setBackId(reply.optString("backId"))
                     pendingTwoFactor = null
                     return FnOsSession(token = outcome.token, secret = reply.optString("secret"))
                 }
@@ -444,7 +481,10 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
                         si = si,
                         inbox = inbox,
                     )
-                    pendingTwoFactor = pending
+                    synchronized(this) {
+                        checkOpen()
+                        pendingTwoFactor = pending
+                    }
                     throw FnOsTwoFactorRequired(pending.challenge)
                 }
 
@@ -494,7 +534,7 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
                 ?: throw FnOsException("两步验证会话已过期，请重新测试连接")
             val payload = JSONObject()
                 .put("req", "user.2fa.loginVerify")
-                .put("reqid", FnOsReqId.next())
+                .put("reqid", requestIds.next())
                 .put("si", pending.si)
                 .put("accessToken", pending.accessToken)
                 .put("code", digits)
@@ -516,13 +556,12 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
             }
             val token = reply.optString("token")
             if (token.isBlank()) throw FnOsException("两步验证通过，但 NAS 没有返回 AccessToken")
-            FnOsReqId.setBackId(reply.optString("backId"))
+            requestIds.setBackId(reply.optString("backId"))
             val newSession = FnOsSession(token = token, secret = reply.optString("secret"))
-            session = newSession
-            FnOsTransport.token = newSession.token
-            pendingTwoFactor = null
-            handshakeInbox = null
-            startPing()
+            synchronized(this@FnOsApi) {
+                if (pendingTwoFactor !== pending) throw FnOsException("两步验证已取消")
+                publishSession(newSession)
+            }
         }
     }
 
@@ -530,9 +569,12 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
     fun hasPendingTwoFactor(): Boolean = pendingTwoFactor != null
 
     /** 放弃等待中的两步验证：关掉半登录连接，API 本身仍可重新登录 */
+    @Synchronized
     fun cancelTwoFactor() {
         pendingTwoFactor = null
+        handshakeInbox?.close(FnOsException("两步验证已取消"))
         handshakeInbox = null
+        transport.token = null
         runCatching { socket?.close(1000, "cancel 2fa") }
         socket = null
         session = null
@@ -587,7 +629,7 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
             .header("x-access-source", "web")
             .get()
             .build()
-        FnOsTransport.client.newCall(request).execute().use { response ->
+        transport.client.newCall(request).readCancellable { response ->
             if (!response.isSuccessful) {
                 // 401 = 访问码本身不对（或已被管理员改掉），其余状态码是网关/网络问题
                 throw FnOsException(
@@ -618,7 +660,7 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
         is UnknownHostException -> "找不到主机 ${access.host}"
         is SocketTimeoutException -> "连接超时，检查地址、端口与路径"
         is ConnectException -> "无法连接 ${access.origin}（检查协议、端口与反代路径）"
-        is SSLException -> if (FnOsTransport.tofu.pinMismatch) {
+        is SSLException -> if (transport.tofu.pinMismatch) {
             "NAS 证书指纹已变化，已清除旧指纹，请再试一次新证书"
         } else {
             "TLS 握手失败（${t.message ?: "自签证书"}）"
@@ -629,6 +671,19 @@ class FnOsApi(private val access: FnOsAccess) : AutoCloseable {
     }
 
     private class ApiResult(val code: Int, val message: String, val data: JSONObject = JSONObject())
+}
+
+/**
+ * 只读请求随调用协程取消。保留 IO 线程上的同步调用，避免切换年份时排在缩略图下载队列后。
+ * 取消监听覆盖整个响应体读取过程，只断开本次请求。原图上传和入库仍单独处理回执。
+ */
+internal suspend fun <T> Call.readCancellable(read: (Response) -> T): T = withContext(Dispatchers.IO) {
+    suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { this@readCancellable.cancel() }
+        if (continuation.isActive) {
+            continuation.resumeWith(runCatching { execute().use(read) })
+        }
+    }
 }
 
 /**

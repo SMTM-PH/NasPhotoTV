@@ -127,7 +127,7 @@ internal class FnOsSmartAlbums(
             // Read the real metadata instead of silently treating every result as a photo.
             val detail = getJson(GALLERY_DETAIL, listOf("id" to id))
             mergeMissing(json, detail)
-            if (!hasPlaybackMetadata(json)) {
+            if (!hasPlaybackMetadata(json, afterDetail = true)) {
                 throw IllegalStateException("飞牛未返回完整媒体信息（id $id）")
             }
             additional = json.getJSONObject("additional")
@@ -146,20 +146,19 @@ internal class FnOsSmartAlbums(
         return json
     }
 
-    private fun hasPlaybackMetadata(json: JSONObject): Boolean {
+    private fun hasPlaybackMetadata(json: JSONObject, afterDetail: Boolean = false): Boolean {
         val name = firstString(json, "fileName")
         if (name.isEmpty()) return false
         val thumb = json.optJSONObject("additional")?.optJSONObject("thumbnail") ?: return false
-        return when (firstString(json, "category").lowercase()) {
-            "video" -> firstString(thumb, "videoUrl").isNotEmpty()
-            "photo" -> {
-                val rawPreview = name.substringAfterLast('.', "").uppercase() in RAW_EXTENSIONS &&
-                    firstString(thumb, "mUrl").isNotEmpty()
-                val hasImage = firstString(thumb, "originalUrl").isNotEmpty() || rawPreview
-                hasImage && (json.optInt("isLive", 0) != 1 || firstString(thumb, "videoUrl").isNotEmpty())
-            }
-            else -> false
+        // 先向详情接口补签名地址。确认类型后，旧版飞牛也可使用媒体流或已有的预览。
+        if (isVideoRecord(json)) {
+            return firstString(thumb, "videoUrl").isNotEmpty() || (afterDetail && json.optLong("id") > 0)
         }
+        if (!firstString(json, "category", "fileType").equals("photo", ignoreCase = true)) return false
+        if (json.optInt("isLive", 0) == 1 && firstString(thumb, "videoUrl").isEmpty()) return false
+        if (afterDetail) return resolveMediaUrls(json, json.optLong("id"), "").fullUrl.isNotBlank()
+        return firstString(thumb, "originalUrl").isNotEmpty() ||
+            (name.substringAfterLast('.', "").uppercase() in RAW_EXTENSIONS && firstString(thumb, "mUrl").isNotEmpty())
     }
 
     /** Preserve already supplied signed URLs while adding missing detail metadata. */

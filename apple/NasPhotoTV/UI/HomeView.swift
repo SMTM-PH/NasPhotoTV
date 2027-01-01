@@ -7,7 +7,10 @@ private enum LoadState: Equatable {
 }
 
 private func albumAccessDenied(_ error: Error) -> Bool {
-    AlbumSource.accessDenied(status: (error as? FnOsHttpError)?.status, message: (error as? FnOsError)?.message)
+    let failure = error as? FnOsError
+    return AlbumSource.accessDenied(
+        status: (error as? FnOsHttpError)?.status, message: failure?.message, businessCode: failure?.businessCode
+    )
 }
 
 private func retryButton(_ label: String = "重试", focus: FocusState<String?>.Binding, key: String, action: @escaping () -> Void) -> some View {
@@ -46,16 +49,17 @@ struct HomeView: View {
     let repository: FnOsRepository
     var onDisconnect: () -> Void
 
-    enum Tab: String, CaseIterable, Identifiable {
-        case smart = "回忆"
-        case gallery = "图库"
-        case albums = "相册"
-        case folders = "文件夹"
-        case people = "人物"
-        case places = "地点"
-        case favorites = "收藏"
-        case settings = "设置"
-        var id: String { rawValue }
+    typealias Tab = HomeTab
+
+    @State private var homeLayout: HomeLayout
+    @State private var editingHome = false
+
+    init(repository: FnOsRepository, onDisconnect: @escaping () -> Void) {
+        self.repository = repository
+        self.onDisconnect = onDisconnect
+        let layout = HomeLayout.load(owner: repository.access.ownerKey)
+        _homeLayout = State(initialValue: layout)
+        _tab = State(initialValue: layout.first)
     }
 
     /// 打开看图的会话（items + 起点）
@@ -82,7 +86,7 @@ struct HomeView: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var favorites = FavoritesStore.shared
 
-    @State private var tab: Tab = .smart
+    @State private var tab: Tab
     @State private var items: [MediaItem] = []
     @State private var timeline: GalleryTimeline?
     @State private var priorityYear: Int?
@@ -97,6 +101,7 @@ struct HomeView: View {
     @State private var showArtBook = false
     @State private var showPhonePhotos = false
     @State private var openAlbumPicker = false
+    @State private var openMusicPanel = false
     @State private var displayAlbumIDs: Set<String> = []
     @State private var approvedPhotos: ApprovedPhotos?
     @State private var displayLoadState: LoadState = .loading
@@ -132,6 +137,17 @@ struct HomeView: View {
             }
             .padding(Tv.Dimen.screenPadding)
             idleTick
+        }
+        .fullScreenCover(isPresented: $editingHome, onDismiss: {
+            focusedId = tab == .settings ? "setting-自定义首页" : "tab-\(tab.rawValue)"
+            touch()
+        }) {
+            HomeLayoutEditor(draft: homeLayout) { next in
+                next.save(owner: repository.access.ownerKey)
+                homeLayout = next
+                tab = next.first
+                editingHome = false
+            } cancel: { editingHome = false }
         }
         .fullScreenCover(item: $viewer, onDismiss: restoreViewerFocus) { session in
             PhotoViewer(
@@ -177,6 +193,7 @@ struct HomeView: View {
             touch()
         }
         .onChange(of: tab) { touch() }
+        .onChange(of: openMusicPanel) { touch() }
         .task(id: libraryReload) { await loadLibrary() }
         .task(id: background) { if let background { await loadYear(background) } }
         .task(id: preferred) { if let preferred { await loadYear(preferred) } }
@@ -214,10 +231,10 @@ struct HomeView: View {
 
     private var navRow: some View {
         HStack(spacing: Tv.Dimen.spaceS) {
-            ForEach(Tab.allCases) { candidate in
+            ForEach(homeLayout.tabs + [.settings]) { candidate in
                 let isActive = tab == candidate
                 Button { tab = candidate } label: {
-                    Text(candidate.rawValue)
+                    Text(candidate.label)
                         .font(.system(size: Tv.Font.body, weight: .semibold))
                         .padding(.horizontal, Tv.Dimen.spaceM)
                         .padding(.vertical, 10)
@@ -304,9 +321,10 @@ struct HomeView: View {
         case .settings:
             SettingsTab(
                 settings: settings, albums: albums, albumState: albumState,
-                displayAlbumIDs: displaySelection, openAlbumPicker: $openAlbumPicker,
+                displayAlbumIDs: displaySelection, openAlbumPicker: $openAlbumPicker, openMusicPanel: $openMusicPanel,
                 previewPhotos: displayPhotos, screensaverStatus: displayStatus, focusedId: $focusedId,
                 onPreview: { if !displayLoading { showScreensaver() } },
+                onCustomizeHome: { editingHome = true },
                 onReloadAlbums: retryAlbums, onDisconnect: onDisconnect
             )
         }
@@ -341,6 +359,8 @@ struct HomeView: View {
     }
 
     private func showCollection(_ collection: Collection) {
+        guard repository.isActive else { return }
+        if collection.kind == .album, !albumCollections.contains(collection) { return }
         collectionReturnFocus = focusedId ?? "collection-\(collection.id)"
         openCollection = collection
     }
@@ -356,7 +376,7 @@ struct HomeView: View {
     private func restoreViewerFocus() {
         touch()
         if let viewerReturnFocus, viewerReturnFocus.hasPrefix("family-"),
-           approvedPhotos?.memories.contains(where: { $0.id == viewerReturnFocus }) != true {
+           !familyMemories.contains(where: { $0.id == viewerReturnFocus }) {
             focusedId = "family-albums"
         } else if tab == .favorites, let viewerReturnFocus {
             let remaining = favoriteItems
@@ -409,7 +429,7 @@ struct HomeView: View {
             Color.clear
                 .frame(width: 0, height: 0)
                 .onChange(of: context.date) { _, date in
-                    guard !screensaverActive, !showArtBook, !showPhonePhotos, !openAlbumPicker,
+                    guard !editingHome, !screensaverActive, !showArtBook, !showPhonePhotos, !openAlbumPicker, !openMusicPanel,
                           viewer == nil, openCollection == nil else { return }
                     guard settings.screensaver.enabled, !displayLoading else { return }
                     let timeout = max(15, settings.screensaver.idleTimeoutSec)
@@ -607,33 +627,33 @@ struct HomeView: View {
     }
 
     private func loadTab(_ requestedTab: Tab) async {
-        guard !Task.isCancelled, tab == requestedTab,
+        func current() -> Bool { repository.isActive && !Task.isCancelled && tab == requestedTab }
+        guard current(),
               [.folders, .people, .smart, .places].contains(requestedTab), tabStates[requestedTab] != .ready else { return }
         tabStates[requestedTab] = .loading
         do {
             switch requestedTab {
             case .folders:
                 let loaded = try await repository.getFolders()
-                try Task.checkCancellation()
+                guard current() else { return }
                 folders = loaded
             case .people:
                 let loaded = try await repository.getPeople()
-                try Task.checkCancellation()
+                guard current() else { return }
                 people = loaded
             case .smart:
                 let loaded = try await repository.getSmartAlbums()
-                try Task.checkCancellation()
+                guard current() else { return }
                 smartAlbums = loaded
             case .places:
                 let loaded = try await repository.getPlaces()
-                try Task.checkCancellation()
+                guard current() else { return }
                 places = loaded
             default: return
             }
-            guard repository.isActive, tab == requestedTab else { return }
             tabStates[requestedTab] = .ready
         } catch {
-            guard repository.isActive, !Task.isCancelled, tab == requestedTab else { return }
+            guard current() else { return }
             tabStates[requestedTab] = .failed(describe(error))
         }
     }
@@ -719,9 +739,14 @@ struct HomeView: View {
         displayLoadState = .ready
     }
 
+    private var familyMemories: [FamilyReview] {
+        guard repository.isActive, let approvedPhotos, approvedPhotos.source == displaySource else { return [] }
+        return approvedPhotos.memories
+    }
+
     private var familySection: some View {
         FamilyReviewSection(
-            memories: approvedPhotos?.source == displaySource ? approvedPhotos?.memories ?? [] : [],
+            memories: familyMemories,
             status: displayStatus, focus: $focusedId,
             chooseAlbums: {
                 tab = .settings
@@ -732,9 +757,8 @@ struct HomeView: View {
                 if case .failed = displaySource.albumState { retryAlbums() }
                 else { displayRevision += 1 }
             },
-            onPlay: { memory in
-                // 旧任务和旧卡片均需通过当前授权快照核对，才可打开全屏放映。
-                guard repository.isActive, approvedPhotos?.source == displaySource else { return }
+            onPlay: { playbackID in
+                guard let memory = familyMemories.first(where: { $0.playbackID == playbackID }) else { return }
                 viewerReturnFocus = memory.id
                 viewer = ViewerSession(items: memory.items, index: 0, slideshowTitle: memory.title)
             },
@@ -1441,10 +1465,13 @@ private struct SettingsTab: View {
     let albumState: LoadState
     @Binding var displayAlbumIDs: Set<String>
     @Binding var openAlbumPicker: Bool
+    @Binding var openMusicPanel: Bool
     let previewPhotos: [MediaItem]
     let screensaverStatus: String
     var focusedId: FocusState<String?>.Binding
     var onPreview: () -> Void
+    var onCustomizeHome: () -> Void
+    @AppStorage("showProgressOnStart") private var showProgressOnStart = true
     var onReloadAlbums: () -> Void
     var onDisconnect: () -> Void
 
@@ -1487,7 +1514,9 @@ private struct SettingsTab: View {
                     .frame(maxWidth: .infinity)
             }
         }
-        .sheet(isPresented: $openMusicPanel) { MusicPanel() }
+        .sheet(isPresented: $openMusicPanel, onDismiss: {
+            focusedId.wrappedValue = "setting-选择配乐与试听"
+        }) { MusicPanel() }
         .onAppear { if openAlbumPicker { active = .screensaver } }
         .sheet(isPresented: $openAlbumPicker, onDismiss: { focusedId.wrappedValue = "setting-客厅展示相册" }) {
             ScrollView {
@@ -1546,6 +1575,7 @@ private struct SettingsTab: View {
         switch active {
         case .appearance:
             section("外观模式") {
+                row("自定义首页", value: "显示与排序", action: onCustomizeHome)
                 ForEach(TvAppearance.allCases) { mode in
                     row(mode.title, value: settings.appearance == mode ? "当前使用" : "") {
                         settings.appearance = mode
@@ -1575,6 +1605,9 @@ private struct SettingsTab: View {
 
         case .playback:
             section("播放设置") {
+                row("照片画质", value: settings.playback.photoQuality.title) {
+                    settings.playback.photoQuality = settings.playback.photoQuality.next
+                }
                 row("照片转场", value: settings.playback.photoMotion.title) {
                     settings.playback.photoMotion = settings.playback.photoMotion.next
                 }
@@ -1583,6 +1616,7 @@ private struct SettingsTab: View {
                     settings.playback.photoIntervalSec =
                         durations.first { $0 > settings.playback.photoIntervalSec } ?? durations[0]
                 }
+                row("开播显示进度", value: showProgressOnStart ? "开" : "关") { showProgressOnStart.toggle() }
                 row("视频默认旋转", value: settings.playback.rotation.title) {
                     settings.playback.rotation = settings.playback.rotation.next
                 }
@@ -1599,7 +1633,7 @@ private struct SettingsTab: View {
                 row("音量", value: "\(Int(settings.screensaver.musicVolume * 100))%") {
                     settings.screensaver.musicVolume = settings.screensaver.musicVolume >= 0.9 ? 0.3 : settings.screensaver.musicVolume + 0.2
                 }
-                row("上传背景音乐", value: MusicStore.shared.latestName ?? "未上传") { openMusicPanel = true }
+                row("选择配乐与试听", value: settings.screensaver.musicTrack.title) { openMusicPanel = true }
             }
 
         case .connection:
@@ -1627,15 +1661,13 @@ private struct SettingsTab: View {
         case .screensaver:
             SettingsSaverPreview(photos: previewPhotos, settings: settings.screensaver)
         case .music:
-            SettingsSummary(title: "背景音乐", text: "手机和电视连接同一局域网后，可以上传自己的音乐。")
+            SettingsSummary(title: "背景音乐", text: "可以试听内置的《晨光》《微风》，或使用最新上传的音乐。选择手机上传后，可通过同一局域网添加自己的音乐。")
         case .connection:
             SettingsSummary(title: "飞牛 NAS", text: "当前账号只读取有权限的相册。可以返回连接页更换账号。")
         case .about:
             SettingsSummary(title: "NAS Photo TV", text: "在 Apple TV 上看飞牛相册。")
         }
     }
-
-    @State private var openMusicPanel = false
 
     private func albumPickerButton(_ title: String, key: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {

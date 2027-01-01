@@ -42,7 +42,10 @@ data class SlideshowProfile(
 
     companion object {
         internal fun from(settings: ScreensaverSettings): SlideshowProfile =
-            SlideshowProfile(settings.slideshowIntervalSec, settings.slideshowTransition, settings.musicEnabled)
+            SlideshowProfile(
+                settings.slideshowIntervalSec, settings.slideshowTransition,
+                settings.musicEnabled, trackName = settings.musicTrackName,
+            )
 
         internal fun decode(raw: String): SlideshowProfile? = runCatching {
             val entry = JSONObject(raw)

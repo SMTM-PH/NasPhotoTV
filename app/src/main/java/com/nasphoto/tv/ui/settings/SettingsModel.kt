@@ -12,14 +12,22 @@ import androidx.compose.runtime.setValue
 import com.nasphoto.tv.data.MediaCache
 import com.nasphoto.tv.data.SettingsStore
 import com.nasphoto.tv.data.SlideshowProfile
+import com.nasphoto.tv.data.mediaIdentityKey
+import com.nasphoto.tv.data.model.NasConnection
 import com.nasphoto.tv.data.model.NasAccount
 import com.nasphoto.tv.data.model.PortraitFit
 import com.nasphoto.tv.data.model.ScreensaverSettings
+import com.nasphoto.tv.data.model.VideoOutput
 import com.nasphoto.tv.data.model.VideoRotation
 import com.nasphoto.tv.data.fn.FnOsApi
+import com.nasphoto.tv.data.fn.FnOsProbeResult
+import com.nasphoto.tv.data.fn.FnOsStats
 import com.nasphoto.tv.data.fn.FnOsTwoFactorChallenge
 import com.nasphoto.tv.data.fn.NasAddressParser
 import com.nasphoto.tv.data.fn.toFnOsAccess
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * ================= 设置页的地址与写操作 =================
@@ -78,14 +86,21 @@ enum class SettingsKey(
     SS_NIGHT_DIM(SettingsGroup.SCREENSAVER, "夜间自动调暗", "降低亮度，保护面板"),
     SS_KEN_BURNS(SettingsGroup.SCREENSAVER, "照片推拉", "让照片缓慢推近"),
     SS_SLIDESHOW_INTERVAL(SettingsGroup.SLIDESHOW, "幻灯片停留", "相册放映中每张照片播放多久"),
-    SS_SLIDESHOW_TRANSITION(SettingsGroup.SLIDESHOW, "换片动效", "相册放映的换片效果"),
-    SS_MUSIC(SettingsGroup.SLIDESHOW, "背景音乐", "幻灯片/屏保时循环播放；可用手机上传音乐"),
+    SS_SLIDESHOW_TRANSITION(SettingsGroup.SLIDESHOW, "换片动效", "选择「随机变化」后，五种动效每轮各用一次"),
+    SS_MUSIC(SettingsGroup.SLIDESHOW, "背景音乐", "为幻灯片和屏保选择内置配乐或手机上传的音乐"),
+    PHOTO_QUALITY(SettingsGroup.SLIDESHOW, "照片画质", "全屏看图和放映共用。缩略图加载更快，看图时按 ↓ 也能切换"),
     SS_PREVIEW(SettingsGroup.SCREENSAVER, "预览屏保", "仅全屏预览，不开启自动屏保"),
 
     PB_AUTOPLAY(SettingsGroup.PLAYBACK, "自动连播下一集", "播完自动播放列表里的下一个"),
     PB_LOOP(SettingsGroup.PLAYBACK, "循环播放", "单个视频播完从头再放"),
     PB_PORTRAIT_FIT(SettingsGroup.PLAYBACK, "竖屏画面", "手机/无人机竖拍视频在电视上的适配方式，播放中可按彩键黄键切换"),
     PB_ROTATION(SettingsGroup.PLAYBACK, "画面旋转", "个别视频方向不对时旋转画面；播放中按 MENU 可临时旋转当前这一条"),
+    PB_VIDEO_OUTPUT(
+        SettingsGroup.PLAYBACK,
+        "默认画面输出",
+        "画面持续偏移时可试用兼容模式。播放中按 ↓ 仅调整当前视频，换片后恢复这里的设置。",
+    ),
+    PB_SHOW_PROGRESS(SettingsGroup.PLAYBACK, "开播显示进度", "关闭后，开播和换片时隐藏标题与进度条。按 ↑ 显示，按 ↓ 调节"),
 
     ABOUT_VERSION(SettingsGroup.ABOUT, "版本", "当前版本"),
     ABOUT_ENGINE(SettingsGroup.ABOUT, "引擎", "渲染与状态框架"),
@@ -284,6 +299,8 @@ class SettingsActions(
     fun toggleNightDim() = store.updateScreensaver { it.copy(nightDim = !it.nightDim) }
     fun toggleKenBurns() = store.updateScreensaver { it.copy(kenBurns = !it.kenBurns) }
 
+    fun togglePhotoQuality() = store.updatePhotoQuality(store.photoQuality.other())
+
     fun cycleSlideshowInterval(reverse: Boolean) {
         store.updateScreensaver { settings ->
             settings.copy(
@@ -307,6 +324,14 @@ class SettingsActions(
     // ---------------- 播放 ----------------
     fun toggleAutoPlayNext() = store.updatePlayback { it.copy(autoPlayNext = !it.autoPlayNext) }
     fun toggleLoop() = store.updatePlayback { it.copy(loopMode = !it.loopMode) }
+    fun toggleStartProgress() = store.updatePlayback { it.copy(showProgressOnStart = !it.showProgressOnStart) }
+    fun toggleVideoOutput() = store.updatePlayback {
+        val output = when (it.videoOutput) {
+            VideoOutput.STANDARD -> VideoOutput.COMPATIBLE
+            VideoOutput.COMPATIBLE -> VideoOutput.STANDARD
+        }
+        it.copy(videoOutput = output)
+    }
 
     /** 竖屏画面：自动填充 → 铺满屏幕 → 完整画面 循环 */
     fun cyclePortraitFit(reverse: Boolean = false) {
@@ -338,6 +363,7 @@ class SettingsActions(
      */
     fun requestReset() {
         if (feedback.resetArmed) {
+            feedback.invalidateNasTest()
             store.reset()
             feedback.disarmReset()
             feedback.toast = "已恢复默认设置"
@@ -355,12 +381,40 @@ class SettingsActions(
 
 }
 
+/** 换号后根视图可能尚未清空缓存，设置页的相册、统计和视频预览必须先核对归属。 */
+internal fun SettingsStore.currentMediaCache(): MediaCache? {
+    val id = nas.activeAccountId
+    if (id.isBlank() || nas.account(id) == null) return null
+    return MediaCache.takeIf { it.ownerAccountId == id && it.ownerIdentityKey == nas.mediaIdentityKey() }
+}
+
+/** 一次探测只使用同一条登录会话，动态码和后续统计都不能转交给下一次探测。 */
+internal class NasTestSession(
+    nas: NasConnection,
+    val testConnection: suspend () -> FnOsProbeResult,
+    val verifyTwoFactor: suspend (String) -> Unit,
+    val stat: suspend () -> FnOsStats,
+    val hasPendingTwoFactor: () -> Boolean,
+    private val onClose: () -> Unit,
+) : AutoCloseable {
+    constructor(nas: NasConnection, api: FnOsApi = FnOsApi(nas.toFnOsAccess())) : this(
+        nas, api::testConnection, api::verifyTwoFactor, api::stat, api::hasPendingTwoFactor, api::close,
+    )
+
+    val identityKey = nas.mediaIdentityKey()
+    val startedNs = System.nanoTime()
+
+    override fun close() = onClose()
+}
+
 /**
  * 设置页的瞬时状态（纯 UI，不进 SettingsStore）：
  *  - 测试连接：真实登录探测
  *  - 恢复默认：二次确认武装态（3 秒自动解除）
  */
-class SettingsFeedback {
+class SettingsFeedback internal constructor(private val openSession: (NasConnection) -> NasTestSession) {
+    constructor() : this({ NasTestSession(it) })
+
     var nasTesting by mutableStateOf(false)
         private set
     /** null = 还没测过 */
@@ -377,12 +431,12 @@ class SettingsFeedback {
     var nasTestError by mutableStateOf<String?>(null)
         private set
 
-    /** 非 null = 账号开启了两步验证，等待用户输入 6 位动态码 */
-    /** 背景音乐面板是否打开（打开时启动手机上传服务） */
+    /** 背景音乐面板是否打开，手机上传由用户在面板中单独开启。 */
     var musicPanel by mutableStateOf(false)
     /** 上传/开关后强制刷新面板（文件名列表、状态） */
     var musicVersion by mutableIntStateOf(0)
 
+    /** 非 null = 账号开启了两步验证，等待用户输入 6 位动态码 */
     var twoFactor by mutableStateOf<FnOsTwoFactorChallenge?>(null)
         private set
     var twoFactorBusy by mutableStateOf(false)
@@ -390,9 +444,7 @@ class SettingsFeedback {
     var twoFactorError by mutableStateOf<String?>(null)
         private set
 
-    /** 两步验证期间必须保留同一个 FnOsApi：临时凭证只对那条 WebSocket 有效 */
-    private var twoFactorApi: FnOsApi? = null
-    private var testStartedNs = 0L
+    private var activeTest: NasTestSession? = null
 
     var resetArmed by mutableStateOf(false)
         private set
@@ -409,123 +461,114 @@ class SettingsFeedback {
 
     var showDesignDetail by mutableStateOf(false)
 
-    /** 地址/账号/密码改动后旧的探测结果失效 */
+    /** 先解除当前会话绑定，再关连接。旧请求即使立刻返回也不能覆盖新状态。 */
     fun invalidateNasTest() {
-        if (nasTesting) return
-        // 改了账号/密码，等着的动态码就对应旧凭据了，直接丢弃这次半登录会话
-        if (twoFactor != null) {
-            twoFactorApi?.close()
-            twoFactorApi = null
+        val old = activeTest
+        activeTest = null
+        nasTesting = false
+        nasTestOk = null
+        nasTestLatency = null
+        nasTestDetail = null
+        nasTestError = null
+        twoFactor = null
+        twoFactorBusy = false
+        twoFactorError = null
+        old?.close()
+    }
+
+    // A → B → A 时身份摘要会再次相同，因此每个挂起点还要检查探测实例。
+    private suspend fun isCurrent(store: SettingsStore, test: NasTestSession): Boolean {
+        currentCoroutineContext().ensureActive()
+        if (activeTest !== test) return false
+        if (test.identityKey == store.nas.mediaIdentityKey()) return true
+        invalidateNasTest()
+        return false
+    }
+
+    private fun finishRequest(test: NasTestSession, keepChallenge: Boolean) {
+        if (activeTest !== test) return
+        nasTesting = false
+        twoFactorBusy = false
+        if (!keepChallenge) {
+            activeTest = null
             twoFactor = null
             twoFactorError = null
+            test.close()
         }
-        nasTestOk = null
-        nasTestLatency = null
-        nasTestDetail = null
-        nasTestError = null
     }
 
-    /** 「测试连接」：真实链路（加密登录 + 签名 stat） */
+    /** 「测试连接」包含登录和签名 stat。重复按确认不排队。 */
     suspend fun runNasTest(store: SettingsStore) {
-        if (nasTesting) return
+        if (activeTest != null) return
+        invalidateNasTest()
+        val test = openSession(store.nas)
+        activeTest = test
         nasTesting = true
-        nasTestOk = null
-        nasTestLatency = null
-        nasTestDetail = null
-        nasTestError = null
+        var keepChallenge = false
         try {
-            val nas = store.nas
-            val api = FnOsApi(nas.toFnOsAccess())
-            var keepForTwoFactor = false
-            try {
-                testStartedNs = System.nanoTime()
-                val result = api.testConnection()
-                val challenge = result.twoFactor
-                if (challenge != null) {
-                    // 不是失败：同一会话等用户输入动态码，验证通过后再 stat
-                    keepForTwoFactor = true
-                    twoFactorApi?.close()
-                    twoFactorApi = api
-                    twoFactor = challenge
-                    twoFactorError = null
-                } else {
-                    nasTestOk = result.ok
-                    if (result.ok) {
-                        nasTestLatency = result.latencyMs
-                        nasTestDetail = buildString {
-                            append("登录成功")
-                            result.stats?.let { append(" · ${it.photoCount} 张照片 / ${it.videoCount} 个视频") }
-                        }
-                        store.reportNasResult(result.latencyMs)
-                    } else {
-                        nasTestError = result.error ?: "连接失败"
-                        store.reportNasResult(null)
-                    }
+            val result = test.testConnection()
+            if (!isCurrent(store, test)) return
+            if (result.twoFactor != null) {
+                twoFactor = result.twoFactor
+                keepChallenge = true
+                return
+            }
+            nasTestOk = result.ok
+            if (result.ok) {
+                nasTestLatency = result.latencyMs
+                nasTestDetail = buildString {
+                    append("登录成功")
+                    result.stats?.let { append(" · ${it.photoCount} 张照片 / ${it.videoCount} 个视频") }
                 }
-            } finally {
-                if (!keepForTwoFactor) api.close()
+                store.reportNasResult(result.latencyMs)
+            } else {
+                nasTestError = result.error ?: "连接失败"
+                store.reportNasResult(null)
             }
         } finally {
-            nasTesting = false
+            finishRequest(test, keepChallenge)
         }
     }
 
-    /** 提交两步验证动态码；成功后才算「测试通过」 */
+    /** 提交动态码。验证码错误时保留原会话供重试，取消或换号后不再请求统计。 */
     suspend fun submitTwoFactor(store: SettingsStore, code: String) {
-        val api = twoFactorApi ?: return
-        if (twoFactorBusy) return
+        val test = activeTest ?: return
+        if (twoFactor == null || twoFactorBusy || !isCurrent(store, test)) return
         twoFactorBusy = true
         twoFactorError = null
+        var keepChallenge = false
         try {
-            api.verifyTwoFactor(code)
-            val stats = api.stat()
-            val latency = ((System.nanoTime() - testStartedNs) / 1_000_000L)
+            test.verifyTwoFactor(code)
+            if (!isCurrent(store, test)) return
+            val stats = test.stat()
+            if (!isCurrent(store, test)) return
+            val latency = ((System.nanoTime() - test.startedNs) / 1_000_000L)
                 .coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
             nasTestOk = true
             nasTestLatency = latency
-            nasTestDetail = buildString {
-                append("两步验证通过 · 登录成功")
-                append(" · ${stats.photoCount} 张照片 / ${stats.videoCount} 个视频")
-            }
-            twoFactor = null
-            twoFactorApi = null
-            api.close()
+            nasTestDetail = "两步验证通过 · 登录成功 · ${stats.photoCount} 张照片 / ${stats.videoCount} 个视频"
             store.reportNasResult(latency)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
-            // 验证码错误时保留会话，用户可以直接改输一次；
-            // 会话本身已经没了（超时/连接断开）就收起输入层，避免一直让用户白输
-            if (api.hasPendingTwoFactor()) {
+            if (!isCurrent(store, test)) return
+            if (test.hasPendingTwoFactor()) {
+                keepChallenge = true
                 twoFactorError = e.message ?: "验证失败"
             } else {
-                twoFactorApi = null
-                twoFactor = null
-                twoFactorError = null
+                nasTestOk = false
                 nasTestError = e.message ?: "两步验证失败，请重新测试连接"
-                runCatching { api.close() }
+                store.reportNasResult(null)
             }
         } finally {
-            twoFactorBusy = false
+            finishRequest(test, keepChallenge)
         }
     }
 
-    /** 设置页销毁时收尾：半登录会话不能留着，否则 WebSocket 会一直挂在 NAS 上 */
-    fun release() {
-        twoFactorApi?.close()
-        twoFactorApi = null
-        twoFactor = null
-        twoFactorBusy = false
-    }
+    fun release() = invalidateNasTest()
 
-    /** 取消两步验证：关掉半登录会话，避免 WebSocket 一直挂着 */
     fun cancelTwoFactor() {
-        twoFactorApi?.close()
-        twoFactorApi = null
-        twoFactor = null
-        twoFactorError = null
-        nasTestOk = null
-        nasTestLatency = null
-        nasTestDetail = null
-        nasTestError = null
+        invalidateNasTest()
         toast = "已取消两步验证"
     }
 

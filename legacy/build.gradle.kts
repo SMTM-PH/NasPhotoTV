@@ -7,7 +7,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// 只共享与 Android 版本无关的协议及已有图标，避免将 Compose、Media3 等引入老系统。
+// 只共享与 Android 版本无关的协议、图标和两首内置配乐。
 val shared = layout.buildDirectory.dir("generated/legacyShared")
 val prepareLegacySources by tasks.registering(Sync::class) {
     from(rootProject.file("app/src/main")) {
@@ -17,7 +17,8 @@ val prepareLegacySources by tasks.registering(Sync::class) {
             "java/com/nasphoto/tv/data/fn/NasAddress.kt",
             "java/com/nasphoto/tv/data/MediaUrls.kt",
             "java/com/nasphoto/tv/data/model/RawExtensions.kt",
-            "res/mipmap-*/ic_launcher.png", "res/drawable/app_banner.png")
+            "res/mipmap-*/ic_launcher.png", "res/drawable/app_banner.png",
+            "res/raw/slide_dawn.m4a", "res/raw/slide_breeze.m4a")
     }
     into(shared)
 }
@@ -31,8 +32,8 @@ android {
         applicationId = "com.nasphoto.tv.legacy"
         minSdk = 14
         targetSdk = 34
-        versionCode = 23
-        versionName = "1.2.17"
+        versionCode = 24
+        versionName = "1.2.18"
     }
     sourceSets.getByName("main") {
         java.srcDir(shared.map { it.dir("java") })

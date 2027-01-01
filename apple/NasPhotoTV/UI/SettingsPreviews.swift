@@ -34,54 +34,78 @@ struct SettingsAppearancePreview: View {
     }
 }
 
+extension SlideshowMotion {
+    var transition: AnyTransition {
+        switch self {
+        case .dissolve, .random: return .opacity
+        case .slide: return .asymmetric(insertion: .move(edge: .trailing), removal: .opacity)
+        case .cut: return .identity
+        case .pushIn: return .asymmetric(insertion: .scale(scale: 0.90).combined(with: .opacity), removal: .opacity)
+        case .reveal: return .asymmetric(insertion: .move(edge: .bottom), removal: .opacity)
+        case .pullBack: return .asymmetric(insertion: .scale(scale: 1.18).combined(with: .opacity), removal: .opacity)
+        }
+    }
+
+    var animation: Animation? {
+        switch self {
+        case .cut: return nil
+        case .pushIn, .pullBack: return .easeOut(duration: 1.2)
+        default: return .easeInOut(duration: 0.7)
+        }
+    }
+}
+
 struct SettingsMotionPreview: View {
     let photos: [MediaItem]
     let motion: SlideshowMotion
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var progress = 0
+    @State private var currentMotion: SlideshowMotion = .cut
 
     var body: some View {
-        SettingsSummary(title: "转场预览", text: motion.title) {
+        SettingsSummary(title: "转场预览", text: motion == .random ? "随机变化 · 五种动效每轮各一次" : motion.title) {
             ZStack {
-                if let photo = photos.isEmpty ? nil : photos[progress % min(photos.count, 2)] {
-                    RemoteImage(url: photo.thumbnailUrl)
-                        .overlay(alignment: .bottomLeading) {
-                            Text(progress.isMultiple(of: 2) ? "照片 A" : "照片 B")
-                                .padding(Tv.Dimen.spaceS)
-                                .background(.black.opacity(0.7), in: Capsule())
-                                .foregroundStyle(.white)
-                                .padding(Tv.Dimen.spaceM)
-                        }
-                } else {
-                    LinearGradient(colors: progress.isMultiple(of: 2)
-                                   ? [Tv.Color.accentAlt, Tv.Color.stage] : [Tv.Color.accent, Tv.Color.surface],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                    Image(systemName: progress.isMultiple(of: 2) ? "mountain.2" : "sun.horizon")
-                        .font(.system(size: Tv.Font.display))
-                        .foregroundStyle(.white)
-                }
+                sample
+                    .id(progress)
+                    .transition(reduceMotion ? .identity : currentMotion.transition)
             }
-            .id(progress)
-            .transition(transition)
             .frame(height: 265)
             .frame(maxWidth: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: Tv.Dimen.radiusM))
         }
         .task(id: motion) {
+            var sequence = SlideshowTransitions()
             progress = 0
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                withAnimation(reduceMotion || motion == .cut ? nil : .easeInOut(duration: 0.45)) { progress += 1 }
+                let next = reduceMotion ? .cut : sequence.next(for: motion)
+                withAnimation(next.animation) {
+                    currentMotion = next
+                    progress += 1
+                }
             }
         }
     }
 
-    private var transition: AnyTransition {
-        guard !reduceMotion else { return .identity }
-        switch motion {
-        case .dissolve: return .opacity
-        case .slide: return .asymmetric(insertion: .move(edge: .trailing), removal: .move(edge: .leading))
-        case .cut: return .identity
+    private var sample: some View {
+        ZStack {
+            if let photo = photos.isEmpty ? nil : photos[progress % min(photos.count, 2)] {
+                RemoteImage(url: photo.thumbnailUrl)
+                    .overlay(alignment: .bottomLeading) {
+                        Text(progress.isMultiple(of: 2) ? "照片 A" : "照片 B")
+                            .padding(Tv.Dimen.spaceS)
+                            .background(.black.opacity(0.7), in: Capsule())
+                            .foregroundStyle(.white)
+                            .padding(Tv.Dimen.spaceM)
+                    }
+            } else {
+                LinearGradient(colors: progress.isMultiple(of: 2)
+                               ? [Tv.Color.accentAlt, Tv.Color.stage] : [Tv.Color.accent, Tv.Color.surface],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                Image(systemName: progress.isMultiple(of: 2) ? "mountain.2" : "sun.horizon")
+                    .font(.system(size: Tv.Font.display))
+                    .foregroundStyle(.white)
+            }
         }
     }
 }

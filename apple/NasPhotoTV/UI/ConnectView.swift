@@ -101,7 +101,7 @@ struct ConnectView: View {
                     .buttonStyle(TvRemoteButtonStyle())
                     .focused($focusedId, equals: "verify-code")
                     .tvFocus(focusedId == "verify-code")
-                    .disabled(submittingCode || twoFactorCode.count != 6)
+                    .disabled(testing || submittingCode || twoFactorCode.count != 6)
                 }
                 .padding(Tv.Dimen.spaceM)
                 .background(RoundedRectangle(cornerRadius: Tv.Dimen.radiusM).fill(Tv.Color.surfaceSoft))
@@ -120,7 +120,7 @@ struct ConnectView: View {
         }
         .onChange(of: settings.access) { _, _ in resetConnection() }
         .onExitCommand(perform: twoFactorActive && !submittingCode ? cancelTwoFactor : nil)
-        .onDisappear { repository?.close() }
+        .onDisappear { resetConnection() }
     }
 
     // MARK: - 局域网发现（对标 Android LanDiscoverySection）
@@ -240,33 +240,39 @@ struct ConnectView: View {
 
     private func currentAccess() -> FnOsAccess { settings.access }
 
-    private func test() async {
-        guard !testing, !submittingCode else { return }
+    private func isCurrent(_ candidate: FnOsRepository) -> Bool {
+        !Task.isCancelled && candidate === repository && candidate.isActive && candidate.access == currentAccess()
+    }
+
+    @discardableResult
+    private func test() async -> FnOsRepository? {
+        guard !testing, !submittingCode else { return nil }
         let access = currentAccess()
         guard !access.baseUrl.isEmpty, !access.username.isEmpty, !access.password.isEmpty else {
             isError = true
             message = "请填写有效的 NAS 地址、账号和密码"
-            return
+            return nil
         }
-        testing = true
         verified = false
         isError = false
         message = "正在连接 \(access.baseUrl)…"
-        defer { testing = false }
         // 凭据变了就换新会话（旧 WebSocket 一并关闭）
         if repository == nil || testedAccess != access {
             repository?.close()
             repository = FnOsRepository(access: access)
             testedAccess = access
         }
-        guard let repository else { return }
+        guard let repository else { return nil }
+        testing = true
+        defer { if self.repository === repository { testing = false } }
         let result = await repository.probe()
-        guard self.repository === repository, currentAccess() == access, !Task.isCancelled else { return }
+        guard isCurrent(repository) else { return nil }
         if result.ok {
             verified = true
             twoFactorActive = false
             isError = false
             message = "连接成功（\(result.latencyMs)ms）· 照片 \(result.stats?.photoCount ?? 0) 张 / 视频 \(result.stats?.videoCount ?? 0) 个，按「进入相册」开始浏览"
+            return repository
         } else if result.twoFactor != nil {
             twoFactorActive = true
             isError = false
@@ -276,6 +282,7 @@ struct ConnectView: View {
             isError = true
             message = result.error ?? "连接失败"
         }
+        return nil
     }
 
     private func connect() async {
@@ -286,27 +293,29 @@ struct ConnectView: View {
             focusedId = "two-factor-code"
             return
         }
-        if !verified || testedAccess != currentAccess() { await test() }
-        guard verified, testedAccess == currentAccess(), let repository, !Task.isCancelled else { return }
+        // 自动重连在测试期间可能已换号。只允许这次操作实际核验的连接进入首页。
+        let candidate = verified && testedAccess == currentAccess() ? repository : await test()
+        guard let candidate, isCurrent(candidate) else { return }
         self.repository = nil
         testedAccess = nil
-        onConnected(repository)
+        onConnected(candidate)
     }
 
     private func submitCode() async {
-        guard let repository, !submittingCode, twoFactorCode.count == 6 else { return }
+        guard let repository, isCurrent(repository), !testing, !submittingCode, twoFactorActive,
+              twoFactorCode.count == 6 else { return }
         submittingCode = true
-        defer { submittingCode = false }
+        defer { if self.repository === repository { submittingCode = false } }
         do {
             try await repository.verifyTwoFactor(twoFactorCode)
-            guard self.repository === repository, testedAccess == currentAccess() else { return }
+            guard isCurrent(repository) else { return }
             verified = true
             twoFactorActive = false
             isError = false
             message = "两步验证通过，按「进入相册」开始浏览"
             focusedId = "connect"
         } catch {
-            guard self.repository === repository, testedAccess == currentAccess() else { return }
+            guard isCurrent(repository) else { return }
             isError = true
             message = FnOsApi.describe(error, access: currentAccess())
             focusedId = "two-factor-code"
@@ -321,6 +330,8 @@ struct ConnectView: View {
     private func resetConnection() {
         repository?.close()
         repository = nil
+        testing = false
+        submittingCode = false
         testedAccess = nil
         verified = false
         twoFactorActive = false

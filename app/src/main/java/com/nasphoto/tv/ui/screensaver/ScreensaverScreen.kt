@@ -79,6 +79,7 @@ fun ScreensaverScreen(
     photos: List<MediaItem>,
     onExit: () -> Unit,
     modifier: Modifier = Modifier,
+    asOverlay: Boolean = false,
 ) {
     // 屏保展示期间循环播放背景音乐（无音乐文件时自动静默）
     SlideshowMusicEffect(active = true)
@@ -103,13 +104,12 @@ fun ScreensaverScreen(
         }
     }
 
-    // ---------- 键盘：任何按键都退出，且必须返回 true 吞掉 ----------
-    // 屏保现在是覆盖层：下层页面仍然组合着并持有焦点。requestFocus 若在覆盖层节点
-    // 完成布局之前调用会失败（被 runCatching 吞掉），按键就会漏到下层页面。
-    // 所以这里重试到真正拿到焦点为止，而不是只试一次。
+    // 外壳在分发按键前消费按下与抬起。覆盖层保留下层卡片的焦点，
+    // 避免移除聚焦节点后系统重新选中页面第一项。独立预览仍需自己接收按键。
     val focusRequester = remember { FocusRequester() }
     var hasFocus by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(asOverlay) {
+        if (asOverlay) return@LaunchedEffect
         repeat(30) { attempt ->
             delay(if (attempt == 0) 80L else 100L)
             if (hasFocus) return@LaunchedEffect
@@ -133,7 +133,7 @@ fun ScreensaverScreen(
             .background(TvColor.Bg)
             .focusRequester(focusRequester)
             .onFocusChanged { hasFocus = it.isFocused }
-            .focusable()
+            .focusable(enabled = !asOverlay)
             .onKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown) exitOnce()
                 true // KeyDown/KeyUp 都吞掉：保证不会同时触发别的动作

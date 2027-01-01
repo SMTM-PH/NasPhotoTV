@@ -20,7 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -39,6 +39,7 @@ import com.nasphoto.tv.ui.theme.TvDimen
 import com.nasphoto.tv.ui.theme.TvType
 import com.nasphoto.tv.ui.viewer.ShowcaseZoom
 import com.nasphoto.tv.ui.viewer.SlideshowPhotoFrame
+import com.nasphoto.tv.ui.viewer.SlideshowTransitions
 import com.nasphoto.tv.ui.viewer.slideshowTransition
 import kotlinx.coroutines.delay
 
@@ -74,28 +75,28 @@ internal fun SlideshowMotionSample(
     modifier: Modifier = Modifier,
     playMotion: Boolean = true,
 ) {
+    val transitions = remember(profile.transition) { SlideshowTransitions(profile.transition) }
     key(profile.transition, profile.frame, replay, playMotion) {
-        var photo by remember { mutableIntStateOf(0) }
+        var motion by remember { mutableStateOf<SlideshowTransition?>(null) }
         LaunchedEffect(Unit) {
             if (playMotion) {
                 delay(PreviewHoldMs.toLong())
-                photo = 1
+                motion = transitions.next()
             }
         }
         AnimatedContent(
-            targetState = photo,
+            targetState = motion,
             modifier = modifier.background(TvColor.Bg).clipToBounds(),
-            transitionSpec = { slideshowTransition(profile.transition) },
+            transitionSpec = { slideshowTransition(targetState ?: profile.transition) },
             label = "slideshowPreview",
-        ) { index ->
-            val painter = painterResource(
-                if (index == 0) R.drawable.slideshow_preview_lake else R.drawable.slideshow_preview_ocean,
-            )
+        ) { appliedMotion ->
+            val photo = if (appliedMotion == null) R.drawable.slideshow_preview_lake else R.drawable.slideshow_preview_ocean
+            val painter = painterResource(photo)
             val aspect = painter.intrinsicSize.width / painter.intrinsicSize.height
             SlideshowPhotoFrame(profile.frame, aspect, Modifier.fillMaxSize()) {
                 ShowcaseZoom(
-                    enabled = playMotion && profile.transition == SlideshowTransition.SHOWCASE,
-                    key = index,
+                    enabled = playMotion && (appliedMotion ?: profile.transition) == SlideshowTransition.SHOWCASE,
+                    key = photo,
                     intervalMs = PreviewHoldMs,
                     modifier = Modifier.fillMaxSize(),
                 ) {

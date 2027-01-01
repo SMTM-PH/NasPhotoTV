@@ -154,6 +154,10 @@ private struct Asn1Reader {
 /// 统一的飞牛协议错误（文案直接给 UI 用）。
 struct FnOsError: Error, LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let businessCode: Int?
+    init(_ message: String, businessCode: Int? = nil) {
+        self.message = message
+        self.businessCode = businessCode
+    }
     var errorDescription: String? { message }
 }

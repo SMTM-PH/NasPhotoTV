@@ -7,6 +7,7 @@ package com.nasphoto.tv.data
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -52,6 +53,25 @@ class MediaUrlsTest {
     }
 
     @Test
+    fun mediumPreviewDoesNotReplaceAnAvailableOriginalStream() {
+        val json = JSONObject(
+            """{"id":7,"photoUUID":"uuid-7","fileName":"a.jpg","category":"photo",
+                "additional":{"thumbnail":{"mUrl":"/preview?token=kept"}}}""",
+        )
+        val urls = resolveMediaUrls(json, 7, base)
+        assertEquals("$base/preview?token=kept", urls.thumbnailUrl)
+        assertEquals("$base/p/api/v1/stream/p/t/7/o/uuid-7", urls.fullUrl)
+    }
+
+    @Test
+    fun missingOriginalAndUuidKeepsThePreviewUsable() {
+        val json = JSONObject("""{"id":8,"fileName":"a.jpg","category":"photo","mUrl":"/preview"}""")
+        val urls = resolveMediaUrls(json, 8, base)
+        assertEquals("$base/preview", urls.thumbnailUrl)
+        assertEquals(urls.thumbnailUrl, urls.fullUrl)
+    }
+
+    @Test
     fun topLevelThumbnailObjectAndDirectFieldsAreSupported() {
         val nested = JSONObject(
             """{"id":7,"photoUUID":"u","fileName":"a.jpg","category":"photo",
@@ -77,10 +97,22 @@ class MediaUrlsTest {
     }
 
     @Test
+    fun fileTypeAloneIdentifiesAVideoAndSelectsItsStream() {
+        val json = JSONObject(
+            """{"id":92,"fileName":"clip.mp4","fileType":"VIDEO","photoUUID":"clip","mUrl":"/poster.jpg"}""",
+        )
+        assertTrue(isVideoRecord(json))
+        val urls = resolveMediaUrls(json, 92, base)
+        assertEquals("$base/poster.jpg", urls.thumbnailUrl)
+        assertEquals("$base/p/api/v1/stream/v/92", urls.fullUrl)
+    }
+
+    @Test
     fun livePhotoUsesVideoStreamWhenVideoUrlMissing() {
         val json = JSONObject(
             """{"id":5,"photoUUID":"live-uuid","fileName":"live.jpg","category":"photo","isLive":1}""",
         )
+        assertFalse(isVideoRecord(json))
         assertEquals("$base/p/api/v1/stream/v/5", resolveMediaUrls(json, 5, base).liveUrl)
     }
 
@@ -93,6 +125,17 @@ class MediaUrlsTest {
             "$base/p/api/v1/stream/p/t/12/m/raw-uuid",
             resolveMediaUrls(json, 12, base).fullUrl,
         )
+    }
+
+    @Test
+    fun rawPhotoKeepsItsSignedPreviewWhenAnOriginalIsAlsoAvailable() {
+        val json = JSONObject(
+            """{"id":13,"photoUUID":"raw-uuid","fileName":"shot.cr3","category":"photo",
+                "mUrl":"/preview.jpg?token=kept","originalUrl":"/shot.cr3"}""",
+        )
+        val urls = resolveMediaUrls(json, 13, base)
+        assertEquals("$base/preview.jpg?token=kept", urls.fullUrl)
+        assertEquals(urls.fullUrl, urls.thumbnailUrl)
     }
 
     @Test

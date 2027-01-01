@@ -7,6 +7,7 @@ package com.nasphoto.tv.data
 
 import android.content.Context
 import android.util.Log
+import com.nasphoto.tv.R
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.OutputStream
@@ -18,12 +19,18 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.security.SecureRandom
 
+/** 冒号不在上传文件名允许的字符中，内置曲目的标识也不依赖构建时生成的资源 ID。 */
+internal sealed class MusicTrack(val key: String, val title: String) {
+    class BuiltIn(key: String, title: String, val style: String, val resource: Int) : MusicTrack(key, title)
+    class Uploaded(val file: File) : MusicTrack(file.name, file.name)
+}
+
 /**
  * 幻灯片背景音乐：本机存储 + 手机网页上传。
  *
  * 电视上没有文件选择器，所以 App 内起一个极简 HTTP 上传页：
  * 手机连同一局域网 → 浏览器打开电视上显示的地址 → 选一个音频文件上传。
- * 上传的音频存在 App 私有目录（filesDir/slideshow_music），取最新一个作为背景音乐循环播放。
+ * 上传的音频存在 App 私有目录（filesDir/slideshow_music），默认播放最新上传的一首。
  */
 object SlideshowMusic {
 
@@ -37,10 +44,18 @@ object SlideshowMusic {
             ?.sortedByDescending { it.lastModified() }
             .orEmpty()
 
-    fun latest(context: Context): File? = tracks(context).firstOrNull()
+    internal val builtIns = listOf(
+        MusicTrack.BuiltIn("builtin:dawn", "晨光", "钢琴", R.raw.slide_dawn),
+        MusicTrack.BuiltIn("builtin:breeze", "微风", "吉他", R.raw.slide_breeze),
+    )
 
-    fun selected(context: Context, trackName: String?): File? =
-        if (trackName == null) latest(context) else tracks(context).firstOrNull { it.name == trackName }
+    internal fun selected(trackName: String?, uploads: () -> List<File>): MusicTrack? {
+        builtIns.firstOrNull { it.key == trackName }?.let { return it }
+        val file = if (trackName == null) uploads().firstOrNull() else uploads().firstOrNull { it.name == trackName }
+        return file?.let { MusicTrack.Uploaded(it) }
+    }
+
+    internal fun selected(context: Context, trackName: String?) = selected(trackName) { tracks(context) }
 
     fun delete(context: Context, file: File) {
         runCatching { if (file.parentFile == dir(context)) file.delete() }
@@ -102,7 +117,7 @@ class MusicUploadServer(private val context: Context) {
                 thread = Thread({ acceptLoop(server) }, "music-upload").apply {
                     isDaemon = true; start()
                 }
-                Log.i(TAG, "listening on $p urls=$urls")
+                Log.i(TAG, "listening on $p")
                 return true
             } catch (_: Throwable) { /* 换下一个端口 */ }
         }

@@ -30,7 +30,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.nasphoto.tv.data.SettingsStore
-import com.nasphoto.tv.data.MediaCache
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
 import com.nasphoto.tv.ui.theme.TvType
@@ -78,10 +77,11 @@ fun SettingsAboutPanel(store: SettingsStore, feedback: SettingsFeedback, modifie
 
         Spacer(Modifier.height(TvDimen.SpaceL))
 
+        val cache = store.currentMediaCache()
         InfoLine("媒体源", "${store.nas.name} · ${store.nas.displayPath}")
-        InfoLine("照片数", "${MediaCache.photoCount} 项")
-        InfoLine("视频数", "${MediaCache.videoCount} 项")
-        InfoLine("相册数", "${MediaCache.albums.size} 个")
+        InfoLine("照片数", "${cache?.photoCount ?: 0} 项")
+        InfoLine("视频数", "${cache?.videoCount ?: 0} 项")
+        InfoLine("相册数", "${cache?.albums?.size ?: 0} 个")
         InfoLine("分辨率", "1920 x 1080 · 10-foot UI")
         InfoLine("交互", "遥控器 D-Pad · 无触屏")
 

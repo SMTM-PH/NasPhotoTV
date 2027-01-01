@@ -3,8 +3,17 @@ package com.nasphoto.tv.ui.viewer
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
 import com.nasphoto.tv.ui.common.effectiveImageWidth
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -69,6 +78,48 @@ class SlideshowPreloadTest {
         assertEquals(1, state.nextPhotoIndex())
         assertEquals(3, state.nextPhotoIndex(after = 1))
         assertEquals("shown", state.current?.id)
+    }
+
+    @Test
+    fun backgroundCancellationDiscardsLateImageAndRestartsWithFullInterval() = runBlocking {
+        val state = PhotoViewerState(listOf(photo("first"), photo("second")), 0, startSlideshow = true)
+        val decoding = CompletableDeferred<Unit>()
+        withTimeout(3_000) {
+            val session = launch {
+                state.runSlideshow(1L, decode = {
+                    decoding.complete(Unit)
+                    try {
+                        awaitCancellation()
+                    } catch (_: CancellationException) {
+                        "late image"
+                    }
+                }) { index, _, _ -> state.showPage(index, 1) }
+            }
+            decoding.await()
+            session.cancelAndJoin()
+            assertTrue(state.slideshowPlaying)
+            assertEquals(0, state.index)
+            val resumed = launch(start = CoroutineStart.UNDISPATCHED) {
+                state.runSlideshow<String>(30_000L, decode = { error("恢复时提前请求了下一张") }) { _, _, _ ->
+                    error("恢复时提前换页")
+                }
+            }
+            assertTrue(resumed.isActive)
+            resumed.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun userPauseDuringDecodeSurvivesResumeWithoutRequestingAnotherPhoto() = runBlocking {
+        val state = PhotoViewerState(listOf(photo("first"), photo("second")), 0, startSlideshow = true)
+        withTimeout(3_000) {
+            state.runSlideshow(1L, decode = {
+                state.pauseSlideshow()
+                "decoded"
+            }) { _, _, _ -> error("用户已暂停") }
+            state.runSlideshow<String>(1L, decode = { error("暂停后不应预取") }) { _, _, _ -> error("意外换页") }
+        }
+        assertEquals(0, state.index)
     }
 
     @Test

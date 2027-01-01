@@ -22,6 +22,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -85,14 +86,19 @@ internal fun effectiveImageWidth(targetWidth: Int, density: Float): Int =
     if (targetWidth >= 1920) targetWidth
     else (targetWidth * (density / 2f)).toInt().coerceIn(targetWidth, 1920)
 
-/** 全局单例 ImageLoader：磁盘/内存缓存由 Coil 管理 */
-object NasImageLoader {
+/** 预览和未连接状态使用无凭据的加载器。实际图库由外壳提供当前仓库的会话。 */
+internal val LocalNasMedia = staticCompositionLocalOf { NasImageLoader(FnOsTransport(), "") }
+
+internal class NasImageLoader(
+    val transport: FnOsTransport,
+    private val owner: String,
+) {
     @Volatile
     private var instance: ImageLoader? = null
 
     fun get(context: Context): ImageLoader = instance ?: synchronized(this) {
         instance ?: ImageLoader.Builder(context.applicationContext)
-            .okHttpClient(FnOsTransport.client)
+            .okHttpClient { transport.client }
             // 电视盒子内存普遍很小（实测本机模拟器 2.8G 上限、整机 7.7G 无 swap），
             // Coil 默认按 JVM 堆百分比取内存缓存，在低内存设备上会把整机拖到 OOM。
             // 这里显式压到 8%（约 20MB 级别），代价是滑动时偶尔要重解码，
@@ -102,13 +108,7 @@ object NasImageLoader {
                     .maxSizePercent(0.08)
                     .build()
             }
-            // 磁盘缓存同理给个上限，避免电视存储被原图缩略图长期撑大
-            .diskCache {
-                DiskCache.Builder()
-                    .directory(context.applicationContext.cacheDir.resolve("image_cache"))
-                    .maxSizeBytes(96L * 1024 * 1024)
-                    .build()
-            }
+            .diskCache { sharedDisk(context.applicationContext) }
             .components {
                 // GIF / 动态 WebP / 动画 HEIF：API 28+ 用系统 ImageDecoder，旧版本用 GifDecoder
                 if (Build.VERSION.SDK_INT >= 28) {
@@ -129,22 +129,29 @@ object NasImageLoader {
             .also { instance = it }
     }
 
-    /**
-     * 清空内存与磁盘缓存。
-     *
-     * 切换飞牛账号时必须调 —— 缓存是按 URL 索引的，而不同账号完全可能命中同一个
-     * 地址键（同一台 NAS、同一套图床），一旦命中就会把上一个账号的照片画到下一个
-     * 账号的界面上。这不是性能问题，是隐私问题。
-     *
-     * [context] 为 null（还没初始化过 ImageLoader）时什么都不做：没有实例就没有缓存。
-     */
-    @OptIn(ExperimentalCoilApi::class)
-    fun clearCaches(context: Context?) {
-        val loader = instance ?: return
-        loader.memoryCache?.clear()
-        // DiskCache.clear() 会删掉缓存目录里的所有文件；不用再手删目录 ——
-        // 目录被删掉后 Coil 不会自动重建，下一次写入会失败。
-        loader.diskCache?.clear()
+    /** 缩略图、原图、屏保预取统一加上归属。即使旧解码晚于清缓存完成，也不会命中新账号。 */
+    fun request(context: Context, url: String): ImageRequest.Builder =
+        ImageRequest.Builder(context).data(url).diskCacheKey("$owner:$url")
+
+    fun shutdown() {
+        instance?.shutdown()
+    }
+
+    // 整个应用共用一份磁盘限额和一个写入器，每次换号销毁旧内存缓存并清盘。
+    companion object {
+        private var disk: DiskCache? = null
+
+        @Synchronized
+        private fun sharedDisk(context: Context): DiskCache = disk ?: DiskCache.Builder()
+            .directory(context.cacheDir.resolve("image_cache"))
+            .maxSizeBytes(96L * 1024 * 1024)
+            .build().also { disk = it }
+
+        @OptIn(ExperimentalCoilApi::class)
+        @Synchronized
+        fun clearDiskCache() {
+            disk?.clear()
+        }
     }
 }
 
@@ -188,17 +195,18 @@ fun MediaImage(
 
     val context = LocalContext.current
     val tint = colorForUrl(url)
+    val media = LocalNasMedia.current
     // targetWidth 是按 1080p（density 2）调的像素值。4K 面板上密度会到 4，
     // 同样的卡片物理像素翻倍，还用原值就会发虚。这里只对「缩略图」按密度等比放大，
     // 封顶 1920 防止低内存电视解码过大位图；本来就是全屏/全景的大图（>=1920）保持原值。
     val effectiveWidth = effectiveImageWidth(targetWidth, LocalDensity.current.density)
     SubcomposeAsyncImage(
-        model = ImageRequest.Builder(context)
-            .data(decodedImage ?: url)
+        model = media.request(context, url)
+            .apply { if (decodedImage != null) data(decodedImage) }
             .size(effectiveWidth)
             .crossfade(decodedImage == null)
             .build(),
-        imageLoader = NasImageLoader.get(context),
+        imageLoader = media.get(context),
         contentDescription = contentDescription,
         modifier = boxModifier,
         contentScale = contentScale,

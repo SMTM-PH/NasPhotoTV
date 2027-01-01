@@ -22,7 +22,6 @@ import android.widget.AbsListView
 import android.widget.AdapterView
 import android.widget.BaseAdapter
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.GridView
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -39,8 +38,9 @@ class LegacyActivity : Activity() {
     private var nas: LegacyNas? = null
     private var images: LegacyImages? = null
     private var video: LegacyVideo? = null
-    private var viewing = false
-    private var autoplay = false
+    private val options by lazy { LegacyOptions(applicationContext) }
+    private var menu: LegacyMenu? = null
+    private var stage: LegacyPhotoStage? = null
     private var current: Page? = null
     private var selected = 0
     // 翻页记录只保留原始偏移、焦点和 ID，避免旧电视常驻整本相册的标题及地址。
@@ -49,7 +49,6 @@ class LegacyActivity : Activity() {
     private var parent: Page? = null
     private var parentSelected = 0
     private var parentHistory = emptyList<Visited>()
-    private val nextSlide = Runnable { advance(1) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -146,7 +145,8 @@ class LegacyActivity : Activity() {
                             password.text.clear()
                             gate.text.clear()
                             images = LegacyImages(applicationContext, client)
-                            navigate(Shelf(Section.GALLERY))
+                            options.connect(address.text.toString().trim(), account.text.toString().trim())
+                            navigate(Shelf(options.home.tabs.first()))
                         }
                         is NeedCode -> {
                             fields.forEach { it.visibility = View.GONE }
@@ -241,6 +241,7 @@ class LegacyActivity : Activity() {
                     if (history.isNotEmpty()) {
                         root.addView(t.button("上一页") { previousPage(shelf) }, t.dp(240), t.height)
                     }
+                    root.addView(t.button("自定义首页") { customizeHome() }, t.dp(240), t.height)
                     root.addView(t.button("返回登录") { signIn() }, t.dp(240), t.height)
                     retry.requestFocus()
                 }
@@ -268,25 +269,40 @@ class LegacyActivity : Activity() {
             })
             return button
         }
-        for (section in listOf(Section.GALLERY, Section.YEARS, Section.PERSONAL, Section.SHARED)) {
+        for (section in options.home.tabs) {
             action(section.title, section == page.shelf.section) { navigate(Shelf(section)) }
         }
-        val prev = if (history.isNotEmpty()) action("上一页") {
+        action("自定义首页") { customizeHome() }
+        root.addView(bar, t.fill, t.height)
+        val commands = t.row()
+        fun command(text: String, click: () -> Unit) = t.button(text, click = click).also {
+            commands.addView(it, LinearLayout.LayoutParams(0, t.height, 1f).apply {
+                leftMargin = t.xs
+                rightMargin = t.xs
+            })
+        }
+        val prev = if (history.isNotEmpty()) command("上一页") {
             previousPage(page.shelf)
         } else null
         page.next?.let { next ->
-            action("下一页") {
+            command("下一页") {
                 history.add(Visited(page.offset, selected, LongArray(page.tiles.size) { page.tiles[it].id }))
                 load(page.shelf, next, 0)
             }
         }
-        if (page.tiles.any { it.child == null && !it.video }) action("放映") {
+        if (page.tiles.any { it.child == null && !it.video }) command("放映") {
             val first = page.tiles.indices.first { !page.tiles[it].video }
             showPhoto(first, true)
         }
-        action("退出账号") { signIn() }
-        root.addView(bar, t.fill, t.height)
-        val title = if (page.tiles.isEmpty()) "暂无内容" else "第 ${history.size + 1} 页"
+        command("看图与播放") { playbackMenu() }
+        command("退出账号") { signIn() }
+        root.addView(commands, t.fill, t.height)
+        val title = when {
+            page.tiles.isNotEmpty() -> "第 ${history.size + 1} 页"
+            page.shelf.section == Section.PEOPLE -> "暂无已识别的人物"
+            page.shelf.section == Section.PLACES -> "暂无带位置信息的照片和视频"
+            else -> "暂无内容"
+        }
         root.addView(t.label("${page.shelf.title}    ·    $title", 20), t.fill, t.height)
         val grid = GridView(this).apply {
             numColumns = 4
@@ -359,10 +375,21 @@ class LegacyActivity : Activity() {
         }
     }
 
+    private fun customizeHome() {
+        menu = LegacyMenu(this, t, options).also { it.home { section ->
+            if (!isFinishing && nas != null) navigate(Shelf(section))
+        } }
+    }
+
+    private fun playbackMenu() {
+        menu = LegacyMenu(this, t, options).also { it.playback { changed ->
+            if (changed && !isFinishing) stage?.updateQuality()
+        } }
+    }
+
     private fun stopViewing() {
-        viewing = false
-        autoplay = false
-        main.removeCallbacks(nextSlide)
+        stage?.close()
+        stage = null
         video?.close()
         video = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -371,66 +398,22 @@ class LegacyActivity : Activity() {
     private fun showVideo(path: String) {
         val client = nas ?: return
         images?.clearPage()
-        val player = LegacyVideo(this, client, path) { returnToGrid() }
+        val player = LegacyVideo(this, client, path, options.playback.showProgress) { returnToGrid() }
         video = player
         player.show()
     }
 
     private fun showPhoto(index: Int, play: Boolean) {
         val page = current ?: return
+        val loader = images ?: return
         selected = index
-        val tile = page.tiles[index]
-        viewing = true
-        autoplay = play
-        main.removeCallbacks(nextSlide)
-        images?.clearPage()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val root = FrameLayout(this).apply { setBackgroundColor(t.stage) }
-        val image = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = tile.title
-        }
-        val status = t.label("正在读取照片…").apply {
-            gravity = Gravity.CENTER
-            setBackgroundColor(t.stage)
-        }
-        root.addView(image, t.fill, t.fill)
-        root.addView(status, FrameLayout.LayoutParams(t.fill, t.dp(32), Gravity.BOTTOM))
-        setContentView(root)
-        fun loaded(ok: Boolean) {
-            if (ok) {
-                status.text = "${tile.title}    ${index + 1} / ${page.tiles.size}     左右切换    确认放映"
-                if (autoplay) status.visibility = View.GONE
-            } else status.text = "照片无法显示，按左右键切换或返回"
-            if (autoplay) main.postDelayed(nextSlide, if (ok) 6000L else 2000L)
-        }
-        images?.load(image, tile.full, true) { ok ->
-            if (!ok && tile.thumb != tile.full) images?.load(image, tile.thumb, true, ::loaded)
-            else loaded(ok)
-        }
-    }
-
-    private fun advance(step: Int) {
-        val items = current?.tiles ?: return
-        var index = selected
-        repeat(items.size) {
-            index = (index + step + items.size) % items.size
-            if (!items[index].video) {
-                showPhoto(index, autoplay)
-                return
-            }
-        }
+        stage = LegacyPhotoStage(this, t, options, loader, page.tiles, { selected = it }, ::playbackMenu)
+            .also { it.show(index, play) }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        if (viewing) when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_LEFT -> { advance(-1); return true }
-            KeyEvent.KEYCODE_DPAD_RIGHT -> { advance(1); return true }
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                if (event.repeatCount == 0) showPhoto(selected, !autoplay)
-                return true
-            }
-        }
+        if (stage?.handle(keyCode, event) == true) return true
         return super.onKeyDown(keyCode, event)
     }
 
@@ -441,7 +424,8 @@ class LegacyActivity : Activity() {
     @Deprecated("Compatibility with Android 4 hardware back key")
     override fun onBackPressed() {
         when {
-            viewing || video != null -> returnToGrid()
+            video?.cancelAdjustments() == true -> return
+            stage != null || video != null -> returnToGrid()
             parent != null -> {
                 revision++
                 history.clear()
@@ -455,8 +439,20 @@ class LegacyActivity : Activity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        stage?.foreground(true)
+    }
+
+    override fun onPause() {
+        stage?.foreground(false)
+        menu?.close()
+        menu = null
+        super.onPause()
+    }
+
     override fun onStop() {
-        if (viewing || video != null) returnToGrid()
+        if (video != null) returnToGrid()
         super.onStop()
     }
 

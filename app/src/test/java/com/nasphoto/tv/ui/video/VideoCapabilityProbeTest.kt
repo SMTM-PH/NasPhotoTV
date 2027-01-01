@@ -5,6 +5,7 @@
 
 package com.nasphoto.tv.ui.video
 
+import androidx.media3.common.PlaybackException
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.data.model.MediaType
 import org.junit.Assert.assertEquals
@@ -94,22 +95,57 @@ class VideoCapabilityProbeTest {
 
     @Test
     fun decodeErrorUsesAssessmentReason() {
-        val assessment = VideoCapabilityProbe.Assessment(true, "针对性诊断：这台电视不支持 10bit")
-        val result = VideoCapabilityProbe.describeFailure(2010, "通用解码失败", assessment)
-        assertEquals("针对性诊断：这台电视不支持 10bit", result)
+        val assessment = VideoCapabilityProbe.assess(item("3840x2160"), device(hevc10 = false))
+        for (code in listOf(
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+        )) {
+            assertEquals("code=$code", assessment.reason, VideoCapabilityProbe.describeFailure(code, "解码失败", assessment))
+        }
     }
 
     @Test
-    fun networkErrorIgnoresAssessmentAndUsesFallback() {
-        val assessment = VideoCapabilityProbe.Assessment(true, "针对性诊断")
-        val result = VideoCapabilityProbe.describeFailure(2005, "网络连接失败", assessment)
-        assertEquals("网络连接失败", result)
+    fun networkContainerAndAudioErrorsKeepTheirActualCauseEvenForRiskyVideo() {
+        val assessment = VideoCapabilityProbe.assess(item("3840x2160"), device(hevc10 = false))
+        assertTrue(assessment.risky)
+        for (code in listOf(
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
+            PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+        )) {
+            assertEquals("原始提示", VideoCapabilityProbe.describeFailure(code, "原始提示", assessment))
+            assertFalse("code=$code", VideoCapabilityProbe.canTryAlternateOutput(code))
+        }
+    }
+
+    @Test
+    fun outputRetryDoesNotMisdiagnoseFrameProcessingOrResourceReclamation() {
+        val assessment = VideoCapabilityProbe.Assessment(true, "设备不支持 10bit")
+        for (code in listOf(
+            PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED,
+            PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED,
+            PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED,
+        )) {
+            assertEquals("当前输出失败", VideoCapabilityProbe.describeFailure(code, "当前输出失败", assessment))
+            assertTrue("code=$code", VideoCapabilityProbe.canTryAlternateOutput(code))
+        }
+        assertTrue(VideoCapabilityProbe.canTryAlternateOutput(PlaybackException.ERROR_CODE_DECODING_FAILED))
+        assertFalse(VideoCapabilityProbe.canTryAlternateOutput(PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED))
+        assertFalse(VideoCapabilityProbe.canTryAlternateOutput(PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES))
     }
 
     @Test
     fun decodeErrorWithoutAssessmentUsesFallback() {
         val result = VideoCapabilityProbe.describeFailure(
-            2001,
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
             "通用解码失败",
             VideoCapabilityProbe.Assessment(false, null),
         )

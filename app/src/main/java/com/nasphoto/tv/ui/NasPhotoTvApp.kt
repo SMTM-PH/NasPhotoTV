@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -23,6 +24,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -54,6 +56,7 @@ import com.nasphoto.tv.ui.connection.ConnectionScreen
 import com.nasphoto.tv.ui.connection.NasSetupScreen
 import com.nasphoto.tv.ui.library.LibraryScreen
 import com.nasphoto.tv.ui.library.folderAlbum
+import com.nasphoto.tv.ui.common.LocalNasMedia
 import com.nasphoto.tv.ui.common.NasImageLoader
 import com.nasphoto.tv.ui.common.ScreenIdleGuard
 import com.nasphoto.tv.ui.screensaver.ScreensaverScreen
@@ -138,8 +141,15 @@ fun NasPhotoTvApp() {
         ) {
             if (nas.isConfigured) FnOsMediaRepository(nas) else null
         }
-        DisposableEffect(repository) {
-            onDispose { repository?.close() }
+        val currentRepository by rememberUpdatedState(repository)
+        val media = remember(repository, identityKey) {
+            NasImageLoader(repository?.transport ?: FnOsTransport(), identityKey)
+        }
+        DisposableEffect(media) {
+            onDispose {
+                media.shutdown()
+                repository?.close()
+            }
         }
         val appContext = LocalContext.current.applicationContext
         val photoOwnerKey = nas.localMediaOwnerKey().takeIf { repository != null }
@@ -156,9 +166,7 @@ fun NasPhotoTvApp() {
         }
 
         // 完整身份变化也覆盖同一账号槽位更换用户名/服务器；设置路由同样清理。
-        // 顺序很重要 —— 先清 MediaCache/图片缓存、丢掉旧 AccessToken，再重建仓库，最后才发请求，
-        // 否则旧账号的照片会在新账号的界面上闪现。这不是显示问题，是隐私问题：
-        // 家人切到自己账号后，不能看到上一个账号的缓存缩略图和星标。
+        // 图片和视频只使用所属仓库的会话。切换时再清除旧媒体快照、磁盘缓存和导航状态。
         val activeAccountId = nas.activeAccountId
         var previousIdentityKey by remember { mutableStateOf<String?>(null) }
         LaunchedEffect(identityKey) {
@@ -167,10 +175,7 @@ fun NasPhotoTvApp() {
             // 首次进入只加载该账号的星标，不做破坏性清理（冷启动没有旧数据可清）
             if (switched) {
                 MediaCache.clear()
-                NasImageLoader.clearCaches(AppContextHolder.context)
-                // token 是全局单例，仓库 close() 不会带走它：不清的话新账号登录前
-                // 图片请求会带着旧账号的 token 打到 NAS 上
-                FnOsTransport.token = null
+                NasImageLoader.clearDiskCache()
                 previousIdentityKey?.let(libraryStateHolder::removeState)
             }
             previousIdentityKey = identityKey
@@ -285,31 +290,15 @@ fun NasPhotoTvApp() {
                         ) }
                     }
                     launch {
-                        val previous = (loadState as? LibraryLoad.Ready)?.library?.recent.orEmpty()
-                        val preview = if (previous.isEmpty()) {
-                            libraryRequest { repository.getRecentPreview(48) }.orEmpty()
-                        } else emptyList()
-                        currentCoroutineContext().ensureActive()
-                        if (preview.isNotEmpty()) publishLibrary { it.copy(recent = preview) }
-                        var resume = false
-                        while (true) {
-                            if (resume) publishLibrary {
-                                it.copy(timelineLoading = true, timelineError = null, timelineFailedYears = emptySet())
-                            }
-                            val result = libraryRequest {
-                                repository.loadTimeline(priorityYear, resume, timelineRetries) { progress ->
-                                    publishLibrary { it.withTimeline(progress, preview, finished = false) }
-                                }
-                            }
-                            currentCoroutineContext().ensureActive()
-                            publishLibrary {
-                                if (result == null) it.copy(timelineLoading = false, timelineError = "暂时无法读取完整图库")
-                                else it.withTimeline(result, preview, finished = true)
-                            }
-                            if (result != null && result.failedYears.isEmpty()) break
-                            timelineRetries.receive()
-                            resume = true
-                        }
+                        loadLibraryTimeline(
+                            needsPreview = (loadState as? LibraryLoad.Ready)?.library?.recent.isNullOrEmpty(),
+                            retries = timelineRetries,
+                            loadPreview = { repository.getRecentPreview(48) },
+                            load = { resume, progress ->
+                                repository.loadTimeline(priorityYear, resume, timelineRetries, progress)
+                            },
+                            publish = ::publishLibrary,
+                        )
                     }
                     launch {
                         val stats = libraryRequest { repository.stats() }
@@ -492,7 +481,7 @@ fun NasPhotoTvApp() {
         }
 
         // 空闲检测：有真实照片时才进入屏保
-        LaunchedEffect(screensaverSettings, saverPhotos, loadState) {
+        LaunchedEffect(identityKey, screensaverSettings, saverPhotos, loadState) {
             while (true) {
                 delay(1000)
                 val idleSec = screensaverSettings.idleTimeoutSec
@@ -514,7 +503,7 @@ fun NasPhotoTvApp() {
             }
         }
 
-        Surface(color = TvColor.Bg, modifier = Modifier.fillMaxSize()) {
+        NasMediaSurface(media) {
             Box(
                 Modifier
                     .fillMaxSize()
@@ -533,8 +522,9 @@ fun NasPhotoTvApp() {
                     },
                     label = "route",
                 ) { (contentIdentity, r, v, p) ->
-                    // 在路由退场动画开始前切断旧账号或已撤销授权的图片。
+                    // 退场时立即释放旧接收页，快速重进也要创建新的上传链接。
                     if (contentIdentity != identityKey ||
+                        (r == AppRoute.PhonePhotos && route != AppRoute.PhonePhotos) ||
                         (v?.requiresDisplayAuthorization == true && v.items.any { it.id !in familyReviewPhotoIds })
                     ) return@AnimatedContent
                     when {
@@ -750,18 +740,21 @@ fun NasPhotoTvApp() {
                                     },
                                     onDone = { code ->
                                         val repo = repository
-                                        if (repo != null && !prompt.busy) {
-                                            startupTwoFactor = StartupTwoFactor(prompt.challenge, busy = true)
+                                        if (repo != null && startupTwoFactor === prompt && !prompt.busy) {
+                                            val verifying = prompt.copy(busy = true, error = null)
+                                            startupTwoFactor = verifying
+                                            fun isCurrent() = currentRepository === repo && startupTwoFactor === verifying &&
+                                                SettingsStore.nas.mediaIdentityKey() == identityKey
                                             uiScope.launch {
                                                 try {
                                                     repo.verifyTwoFactor(code)
-                                                    if (SettingsStore.nas.mediaIdentityKey() != identityKey) return@launch
+                                                    if (!isCurrent()) return@launch
                                                     startupTwoFactor = null
                                                     refreshToken += 1
                                                 } catch (cancelled: CancellationException) {
                                                     throw cancelled
                                                 } catch (e: Exception) {
-                                                    if (SettingsStore.nas.mediaIdentityKey() != identityKey) return@launch
+                                                    if (!isCurrent()) return@launch
                                                     if (repo.hasPendingTwoFactor()) {
                                                         startupTwoFactor = startupTwoFactor?.copy(
                                                             busy = false,
@@ -790,6 +783,7 @@ fun NasPhotoTvApp() {
                         ScreensaverScreen(
                             settings = screensaverSettings,
                             photos = saverPhotos,
+                            asOverlay = true,
                             onExit = {
                                 screensaverVisible = false
                                 lastInteractionMs = System.currentTimeMillis()
@@ -800,6 +794,13 @@ fun NasPhotoTvApp() {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun NasMediaSurface(media: NasImageLoader, content: @Composable () -> Unit) {
+    CompositionLocalProvider(LocalNasMedia provides media) {
+        Surface(color = TvColor.Bg, modifier = Modifier.fillMaxSize(), content = content)
     }
 }
 
@@ -829,12 +830,20 @@ private data class DisplayAlbumResult(
     val failed: Boolean,
 )
 
-private data class AppContent(
+internal data class AppContent(
     val identityKey: String,
     val route: AppRoute,
     val viewer: ViewerRequest?,
     val player: PlayerRequest?,
-)
+) {
+    // AnimatedContent 在转场期间反复将目标状态用作键。保留完整的相等比较，
+    // 哈希只取路由和入口位置，避免每帧遍历整份照片或视频列表。
+    override fun hashCode(): Int {
+        var hash = 31 * identityKey.hashCode() + route.hashCode()
+        hash = 31 * hash + (viewer?.initialIndex ?: -1)
+        return 31 * hash + (player?.initialIndex ?: -1)
+    }
+}
 
 /** 媒体库的加载状态：所有内容都来自 NAS，没有就绪数据时显示对应引导页 */
 private sealed interface LibraryLoad {

@@ -6,11 +6,13 @@
 package com.nasphoto.tv.legacy
 
 import com.nasphoto.tv.data.firstNonBlank
+import com.nasphoto.tv.data.isVideoRecord
 import com.nasphoto.tv.data.resolveMediaUrls
 import org.json.JSONObject
 
 internal enum class Section(val title: String) {
-    GALLERY("图库"), YEARS("按年找图"), PERSONAL("个人相册"), SHARED("共享相册"), ALBUM("相册")
+    GALLERY("图库"), YEARS("时间"), PERSONAL("个人相册"), SHARED("共享相册"),
+    PEOPLE("人物"), PLACES("地点"), ALBUM("相册"), PERSON("人物照片"), PLACE("地点照片")
 }
 
 internal data class Shelf(
@@ -19,6 +21,10 @@ internal data class Shelf(
     val album: Long = 0,
     val year: Int = 0,
     val expected: Int = 0,
+    val point: PlacePoint? = null,
+    val days: List<PersonDay>? = null,
+    /** 随当前目录及其子页保留。切换栏目、重新进入或退出账号时，新的 Shelf 从头加载。 */
+    val directory: List<LegacyCategory>? = null,
 )
 
 internal data class Tile(
@@ -28,7 +34,10 @@ internal data class Tile(
     val full: String = "",
     val video: Boolean = false,
     val child: Shelf? = null,
-)
+) {
+    val hasTwoPhotoSizes: Boolean
+        get() = !video && child == null && full.isNotBlank() && thumb.isNotBlank() && thumb != full
+}
 
 internal data class Page(val shelf: Shelf, val offset: Int, val tiles: List<Tile>, val next: Int?)
 
@@ -36,9 +45,15 @@ internal data class Page(val shelf: Shelf, val offset: Int, val tiles: List<Tile
 internal class LegacyLibrary(private val get: (String, Map<String, String>) -> JSONObject) {
     fun read(shelf: Shelf, offset: Int, previous: Set<Long>): Page {
         if (shelf.section == Section.YEARS) return years(shelf)
+        if (shelf.section == Section.PEOPLE || shelf.section == Section.PLACES) {
+            return LegacyCollections(get).directory(shelf, offset)
+        }
+        if (shelf.section == Section.PERSON) {
+            return LegacyCollections(get).person(shelf, offset, previous, ::media)
+        }
         val params = mutableMapOf("limit" to PAGE_SIZE.toString(), "offset" to offset.toString())
         val directory = shelf.section == Section.PERSONAL || shelf.section == Section.SHARED
-        if (shelf.section != Section.GALLERY) {
+        if (shelf.section != Section.GALLERY && shelf.section != Section.PLACE) {
             params["sort_direction"] = "desc"
             params["sort_by"] = if (shelf.section == Section.SHARED) "share_mod_time" else "date_time"
         }
@@ -56,12 +71,19 @@ internal class LegacyLibrary(private val get: (String, Map<String, String>) -> J
                 params["end_time"] = "${year ?: 2099}:12:31 23:59:59"
                 "gallery/getList"
             }
-            Section.YEARS -> error("年份索引单独加载")
+            Section.PLACE -> {
+                params.putAll(requireNotNull(shelf.point).bounds())
+                params["startTime"] = "1970:01:01 00:00:00"
+                params["endTime"] = "2099:12:31 23:59:59"
+                "map/photoList"
+            }
+            else -> error("索引单独加载")
         }
         val data = get("/p/api/v1/$path", params)
         // getList 的 total 可能仅指当前页。按年浏览采用时间线计数，全库则读到空页。
         val reported = data.optInt("total", -1)
         val total = when {
+            shelf.section == Section.PLACE -> maxOf(shelf.expected, reported)
             shelf.section == Section.GALLERY || reported <= 0 -> shelf.expected
             reported < shelf.expected -> throw NasFailure("项目数量已变化，请重新打开列表")
             else -> reported
@@ -83,7 +105,7 @@ internal class LegacyLibrary(private val get: (String, Map<String, String>) -> J
         if (count > 0 && tiles.isEmpty()) throw NasFailure("NAS 返回重复页，请稍后重试")
         // 重叠记录占用服务端偏移，但不计入已读取的项目数量。
         val loaded = previous.size + tiles.size
-        if (total > 0 && loaded > total) throw NasFailure("项目数量已变化，请重新打开列表")
+        if (total > 0 && loaded > total && shelf.section != Section.PLACE) throw NasFailure("项目数量已变化，请重新打开列表")
         val next = (offset + count).takeIf { count > 0 && (total <= 0 || loaded < total) }
         return Page(shelf.copy(expected = total), offset, tiles.values.toList(), next)
     }
@@ -115,11 +137,10 @@ internal class LegacyLibrary(private val get: (String, Map<String, String>) -> J
 
     private fun media(id: Long, row: JSONObject): Tile {
         val urls = resolveMediaUrls(row, id, "")
-        val video = row.optString("category").equals("video", true) ||
-            row.optString("fileType").equals("video", true)
+        val video = isVideoRecord(row)
         val name = firstNonBlank(row, "fileName", "name").substringBeforeLast('.')
         return Tile(id, name.ifBlank { if (video) "视频" else "照片" }, urls.thumbnailUrl, urls.fullUrl, video)
     }
 
-    private companion object { const val PAGE_SIZE = 24 }
+    companion object { const val PAGE_SIZE = 24 }
 }

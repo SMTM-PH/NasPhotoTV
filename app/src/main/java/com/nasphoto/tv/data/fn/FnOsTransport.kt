@@ -11,21 +11,24 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.RequestBody
+import okio.BufferedSink
+import java.io.IOException
 import java.security.SecureRandom
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 
 /**
- * 全局传输层：API、图片（Coil）与视频（ExoPlayer）共用同一套
+ * 每个登录会话独立持有传输层。同一会话的 API、图片（Coil）与视频（ExoPlayer）共用
  * 自签证书信任、cookie 与 AccessToken 注入。
  *
  * token 是动态读的 —— 重新登录后不需要重建任何客户端，
  * 正在排队的图片/视频请求会自动带上新 token。
  */
-object FnOsTransport {
+internal class FnOsTransport {
 
     @Volatile
     var token: String? = null
@@ -34,15 +37,27 @@ object FnOsTransport {
     internal val tofu: FnOsTofuTrust by lazy { FnOsTofuTrust(pinStore) }
     private val cookieJar = InMemoryCookieJar()
 
+    private val dispatcher = Dispatcher()
+    @Volatile private var closed = false
+
+    fun close() {
+        closed = true
+        token = null
+        cookieJar.close()
+        dispatcher.cancelAll()
+    }
+
     val client: OkHttpClient by lazy {
         val ssl = SSLContext.getInstance("TLS").apply {
             init(null, arrayOf(tofu), SecureRandom())
         }
         OkHttpClient.Builder()
+            .dispatcher(dispatcher)
             .sslSocketFactory(ssl.socketFactory, tofu)
             .hostnameVerifier(tofu)
             .cookieJar(cookieJar)
             .addInterceptor { chain ->
+                if (closed) throw IOException("NAS 会话已关闭")
                 val current = token
                 val original = chain.request()
                 // 已显式带 token 的请求（API 会话）不覆盖；图片/视频走这里注入当前 token
@@ -75,6 +90,19 @@ object FnOsTransport {
             .retryOnConnectionFailure(false)
             .followRedirects(false)
             .followSslRedirects(false)
+            .addInterceptor { chain ->
+                // 503 且 Retry-After 为 0 时，OkHttp 仍可能自动重发普通请求体。
+                // 由队列决定重试原图还是核对已提交的入库结果。
+                val request = chain.request()
+                val body = request.body ?: return@addInterceptor chain.proceed(request)
+                val once = object : RequestBody() {
+                    override fun isOneShot() = true
+                    override fun contentType() = body.contentType()
+                    override fun contentLength() = body.contentLength()
+                    override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+                }
+                chain.proceed(request.newBuilder().method(request.method, once).build())
+            }
             .callTimeout(120, TimeUnit.SECONDS)
             .build()
     }
@@ -85,12 +113,12 @@ object FnOsTransport {
             context,
             OkHttpDataSource.Factory(mediaClient).setUserAgent(USER_AGENT),
         )
-
-    private const val USER_AGENT = "NASPhotoTV/1.0 (Android TV)"
 }
 
+private const val USER_AGENT = "NASPhotoTV/1.0 (Android TV)"
+
 /**
- * 进程内 cookie 表，按 host 分桶、按 cookie 名合并。
+ * 会话内 cookie 表，按 host 分桶、按 cookie 名合并。
  *
  * 为什么不能整桶替换：开启「访问码」的 NAS 会在 `/access_code_verify` 下发
  * `os-access-code`（HttpOnly，网关级凭证）。它只在那一次响应里出现，之后的
@@ -99,32 +127,28 @@ object FnOsTransport {
  * 所以这里按名字合并，只让同名 cookie 被更新。
  */
 internal class InMemoryCookieJar : CookieJar {
-    private val byHost = ConcurrentHashMap<String, Map<String, Cookie>>()
+    private val byHost = mutableMapOf<String, MutableMap<String, Cookie>>()
+    private var closed = false
 
+    @Synchronized
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-        if (cookies.isEmpty()) return
-        byHost.compute(url.host) { _, existing ->
-            val merged = LinkedHashMap(existing.orEmpty())
-            cookies.forEach { merged[it.name] = it }
-            merged
-        }
+        if (closed || cookies.isEmpty()) return
+        val stored = byHost.getOrPut(url.host) { linkedMapOf() }
+        cookies.forEach { stored[it.name] = it }
     }
 
+    @Synchronized
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        val stored = byHost[url.host] ?: return emptyList()
         val now = System.currentTimeMillis()
-        val stored = byHost[url.host]?.values?.toList().orEmpty()
-        val usable = stored.filter { it.expiresAt > now && it.matches(url) }
-        // 过期项顺手清掉：电视常年不关机，别让死 cookie 一直堆在表里
-        if (usable.size != stored.size) {
-            byHost.computeIfPresent(url.host) { _, existing ->
-                existing.filterValues { it.expiresAt > now }
-            }
-        }
-        return usable
+        stored.values.removeAll { it.expiresAt <= now }
+        return stored.values.filter { it.matches(url) }
     }
 
-    /** 仅供测试：清空 */
-    internal fun clearForTest() {
+    /** 清理和写入使用同一把锁，已经在回程的响应也不能重新写入旧凭据。 */
+    @Synchronized
+    fun close() {
+        closed = true
         byHost.clear()
     }
 }

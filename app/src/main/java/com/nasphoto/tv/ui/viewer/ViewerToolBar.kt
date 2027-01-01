@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -55,12 +56,14 @@ import com.nasphoto.tv.ui.theme.TvType
 /**
  * ================= 底部工具按钮行 =================
  *
- * 左右翻图由画面方向键处理。这里只保留五个操作；横向滚动兜底超大字体，
+ * 左右翻图由画面方向键处理。横向滚动兜底超大字体，
  * 控件始终留有焦点缩放余量，UP 回照片、DOWN 进入当前缩略图。
  */
 @Composable
 fun ViewerToolBar(
     state: PhotoViewerState,
+    photoQualityLabel: String,
+    onTogglePhotoQuality: () -> Unit,
     onToggleInfo: () -> Unit,
     onToggleStar: () -> Unit,
     onToggleSlideshow: () -> Unit,
@@ -115,6 +118,13 @@ fun ViewerToolBar(
             active = state.zoomed,
             onClick = onToggleZoom,
         )
+        if (item?.isVideo() == false) {
+            ToolChip(
+                icon = Icons.Filled.HighQuality,
+                label = photoQualityLabel,
+                onClick = onTogglePhotoQuality,
+            )
+        }
         ToolChip(
             icon = Icons.Filled.Close,
             label = "关闭",

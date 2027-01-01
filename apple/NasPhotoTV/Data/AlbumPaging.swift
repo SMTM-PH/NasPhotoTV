@@ -10,8 +10,11 @@ enum AlbumSource: String, CaseIterable {
         return (personal + shared).filter { ids.insert($0.id).inserted }
     }
 
-    static func accessDenied(status: Int?, message: String?) -> Bool {
-        if let status { return [401, 403, 404, 410].contains(status) }
+    static func accessDenied(status: Int?, message: String?, businessCode: Int? = nil) -> Bool {
+        let denied = [401, 403, 404, 410]
+        if let status { return denied.contains(status) }
+        // HTTP 成功也可能携带业务错误。保留错误码判定，兼容旧版仅通过文案表达的拒绝。
+        if let businessCode, denied.contains(businessCode) || businessCode == 5001 { return true }
         guard let message = message?.lowercased() else { return false }
         return [
             "无权", "没有权限", "权限不足", "无访问权限", "拒绝访问", "取消分享", "取消共享",

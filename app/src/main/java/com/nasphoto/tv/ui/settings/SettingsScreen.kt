@@ -64,6 +64,7 @@ import com.nasphoto.tv.data.SettingsStore
 import com.nasphoto.tv.data.model.MediaItem
 import com.nasphoto.tv.ui.library.TvFocusBox
 import com.nasphoto.tv.ui.theme.NasPhotoTvTheme
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.channels.Channel
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
@@ -157,8 +158,7 @@ fun SettingsScreen(
         }
     }
 
-    // 动作队列：按键只入队，由单个协程串行执行（测试连接会挂起，避免叠跑）。
-    // 注意别用 List.size 当 LaunchedEffect 的 key：出队会改变 size，从而取消正在跑的探测。
+    // 联网更新等操作串行执行。连接测试须在按键时绑定账号，不能排到换号后再执行。
     val actionQueue = remember { Channel<SettingsKey>(Channel.UNLIMITED) }
 
     // 密码 / 访问码的电视键盘输入层
@@ -174,14 +174,13 @@ fun SettingsScreen(
         }
     }
 
-    // 动作队列：串行执行（测试连接会挂起），不会叠跑
     LaunchedEffect(Unit) {
         for (key in actionQueue) {
             when (key) {
                 SettingsKey.SS_MUSIC -> feedback.musicPanel = true
-                SettingsKey.NAS_TEST -> feedback.runNasTest(store)
                 SettingsKey.NAS_REFRESH -> {
                     // 回媒体库会触发外壳重新拉取时间线与相册
+                    feedback.release()
                     feedback.toast = "正在刷新媒体库…"
                     onRefreshLibrary()
                 }
@@ -243,6 +242,7 @@ fun SettingsScreen(
                     } else if (feedback.showDesignDetail) {
                         feedback.showDesignDetail = false
                     } else {
+                        feedback.release()
                         onClose()
                     }
                     true
@@ -294,7 +294,13 @@ fun SettingsScreen(
                         },
                         requesterFor = requesters::getValue,
                         categoryFocus = categoryRequesters.getValue(focusedKey.group),
-                        onQueue = { key -> actionQueue.trySend(key) },
+                        onQueue = { key ->
+                            if (key == SettingsKey.NAS_TEST) {
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) { feedback.runNasTest(store) }
+                            } else {
+                                actionQueue.trySend(key)
+                            }
+                        },
                         onEditText = { key -> textTarget = key },
                         onOpenDisplayAlbums = { displayAlbumsOpen = true },
                         width = leftWidth,
@@ -399,7 +405,7 @@ fun SettingsScreen(
             )
         }
 
-        // ---------------- 背景音乐（手机上传） ----------------
+        // ---------------- 背景音乐和手机上传 ----------------
         if (feedback.musicPanel) {
             MusicOverlay(store = store, feedback = feedback, onClose = { feedback.musicPanel = false })
         }
@@ -425,8 +431,8 @@ fun SettingsScreen(
                     maxLength = 6,
                     onCancel = { feedback.cancelTwoFactor() },
                     onDone = { code ->
-                        if (!feedback.twoFactorBusy) {
-                            scope.launch { feedback.submitTwoFactor(store, code) }
+                        if (feedback.twoFactor === challenge && !feedback.twoFactorBusy) {
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) { feedback.submitTwoFactor(store, code) }
                         }
                     },
                 )
@@ -675,6 +681,7 @@ private fun stepAction(key: SettingsKey, actions: SettingsActions): ((Boolean) -
     SettingsKey.SS_INTERVAL -> { _ -> actions.cyclePhotoInterval() }
     SettingsKey.SS_SLIDESHOW_INTERVAL -> { left -> actions.cycleSlideshowInterval(left) }
     SettingsKey.SS_SLIDESHOW_TRANSITION -> { left -> actions.cycleSlideshowTransition(left) }
+    SettingsKey.PHOTO_QUALITY -> { _ -> actions.togglePhotoQuality() }
     SettingsKey.SS_CLOCK -> { _ -> actions.cycleClockStyle() }
     SettingsKey.SS_BACKGROUND -> { _ -> actions.cycleBackground() }
     SettingsKey.SS_DATE -> { _ -> actions.toggleDate() }
@@ -685,6 +692,8 @@ private fun stepAction(key: SettingsKey, actions: SettingsActions): ((Boolean) -
     SettingsKey.PB_LOOP -> { _ -> actions.toggleLoop() }
     SettingsKey.PB_PORTRAIT_FIT -> { isLeft -> actions.cyclePortraitFit(reverse = isLeft) }
     SettingsKey.PB_ROTATION -> { isLeft -> actions.cycleVideoRotation(reverse = isLeft) }
+    SettingsKey.PB_VIDEO_OUTPUT -> { _ -> actions.toggleVideoOutput() }
+    SettingsKey.PB_SHOW_PROGRESS -> { _ -> actions.toggleStartProgress() }
     SettingsKey.ABOUT_UPDATE_AUTO -> { _ -> actions.toggleAutoCheck() }
     else -> null
 }

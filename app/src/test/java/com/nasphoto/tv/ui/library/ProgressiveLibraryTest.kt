@@ -48,6 +48,31 @@ class ProgressiveLibraryTest {
     }
 
     @Test
+    fun deepFocusAndOpenUseTheKnownPositionAndValidateItAfterReordering() {
+        val photo = MediaItem("9500", "旧照", MediaType.PHOTO, "", dateTaken = LocalDate.of(2015, 1, 1))
+        var reads = 0
+        val items = object : AbstractList<MediaItem>() {
+            override val size = 10_001
+            override fun get(index: Int): MediaItem {
+                reads++
+                check(index == 9500) { "Unexpected full scan at $index" }
+                return photo
+            }
+        }
+        assertEquals(9500, items.restoreCardIndex(photo.id, 9500) { it.id })
+        var opened = -1
+        val show: (List<MediaItem>, Int, String) -> Unit = { _, index, _ -> opened = index }
+        val play: (List<MediaItem>, Int, String) -> Unit = { _, _, _ -> error("Not a video") }
+        openMedia(photo, items, "找照片", show, play, 9500)
+        assertEquals(9500, opened)
+        assertEquals(2, reads)
+        val changed = listOf(photo.copy(id = "new"), photo)
+        assertEquals(1, changed.restoreCardIndex(photo.id, 0) { it.id })
+        openMedia(photo, changed, "找照片", show, play, 0)
+        assertEquals(1, opened)
+    }
+
+    @Test
     fun pinAndUnpinMoveFocusWithTheSameAlbumWithoutChangingNasOrder() {
         val albums = (1..301).map { Album("$it", "相册 $it", "", 1) }
         val withPins = orderedAlbums(albums, listOf("301", "3", "301"))

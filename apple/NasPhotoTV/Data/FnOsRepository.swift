@@ -132,7 +132,7 @@ final class FnOsRepository {
             let before = collected.count
             for json in page {
                 guard let item = Self.parseMedia(json, baseUrl: access.baseUrl) else { throw IncompleteRange() }
-                let date = Self.isoDate(item.dateTaken)
+                let date = Self.calendarDate.key(item.dateTaken)
                 guard date >= start, date <= end else { throw IncompleteRange() }
                 collected.putIfAbsent(item)
             }
@@ -251,7 +251,7 @@ final class FnOsRepository {
         let full = isVideo ? videoStream : (
             rawExtensions.contains(ext)
                 ? [medium, small, original, photoStream(id: id, size: "m", uuid: uuid)]
-                : [original, medium, photoStream(id: id, size: "o", uuid: uuid)]
+                : [original, photoStream(id: id, size: "o", uuid: uuid), medium]
         ).first { !$0.isEmpty } ?? ""
 
         let width = json.int("width")
@@ -268,7 +268,7 @@ final class FnOsRepository {
             thumbnailUrl: absolute(thumb.isEmpty ? full : thumb, baseUrl: baseUrl),
             isLive: isLive,
             liveUrl: isLive ? absolute(videoStream, baseUrl: baseUrl) : "",
-            dateTaken: parseDate(firstString(json, "dateTime", "photoDateTime", "createTime", "mtime")),
+            dateTaken: calendarDate.parse(firstString(json, "dateTime", "photoDateTime", "createTime", "mtime")),
             durationMs: isVideo ? Self.durationMs(json) : 0,
             sizeBytes: json.int64("fileSize"),
             resolution: width > 0 && height > 0 ? "\(width)x\(height)" : "",
@@ -294,19 +294,7 @@ final class FnOsRepository {
         )
     }
 
-    private static let calendarDate: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
-
-    private static func parseDate(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespaces)
-        guard trimmed.count >= 10 else { return nil }
-        let head = String(trimmed.prefix(10)).replacingOccurrences(of: ":", with: "-")
-        return calendarDate.date(from: head)
-    }
+    private static let calendarDate = GalleryDate()
 
     private static func durationMs(_ json: Json) -> Int64 {
         let millis = json.int64("durationMs")
@@ -659,11 +647,10 @@ extension FnOsRepository {
         obj["id"] = id
         obj = Self.ensureThumbnail(obj)
         if !Self.hasPlaybackMetadata(obj) {
-            if let detail = try? await api.getJson(Self.galleryGetOne, params: [KeyValue("id", id)]) {
-                obj = Self.ensureThumbnail(Self.mergeMissing(target: obj, fallback: detail.raw))
-            }
+            let detail = try await api.getJson(Self.galleryGetOne, params: [KeyValue("id", id)])
+            obj = Self.ensureThumbnail(Self.mergeMissing(target: obj, fallback: detail.raw))
         }
-        guard Self.hasPlaybackMetadata(obj) else {
+        guard Self.hasPlaybackMetadata(obj, afterDetail: true) else {
             throw FnOsError("飞牛未返回完整媒体信息（id \(id)）")
         }
         let uuid = Self.firstString(Json(obj), "uuid", "photoUUID", "session")
@@ -690,19 +677,20 @@ extension FnOsRepository {
         return out
     }
 
-    private static func hasPlaybackMetadata(_ obj: [String: Any]) -> Bool {
+    private static func hasPlaybackMetadata(_ obj: [String: Any], afterDetail: Bool = false) -> Bool {
         let json = Json(obj)
         let fileName = json.string("fileName")
         guard !fileName.isEmpty else { return false }
         let thumb = json.dict("additional").dict("thumbnail")
-        let category = json.string("category").lowercased()
+        let category = firstString(json, "category", "fileType").lowercased()
         let videoUrl = thumb.string("videoUrl")
         let ext = (fileName.split(separator: ".").last.map(String.init) ?? "").uppercased()
         switch category {
         case "video":
-            return !videoUrl.isEmpty
+            return !videoUrl.isEmpty || (afterDetail && json.int64("id") > 0)
         case "photo":
             let hasImage = !thumb.string("originalUrl").isEmpty
+                || (afterDetail && parseMedia(json, baseUrl: "")?.url.isEmpty == false)
                 || (rawExtensions.contains(ext) && !thumb.string("mUrl").isEmpty)
             let liveOk = json.int("isLive") != 1 || !videoUrl.isEmpty
             return hasImage && liveOk
@@ -801,10 +789,5 @@ extension FnOsRepository {
 
     private static func newer(_ a: MediaItem, _ b: MediaItem) -> Bool {
         (a.dateTaken ?? .distantPast) > (b.dateTaken ?? .distantPast)
-    }
-
-    private static func isoDate(_ date: Date?) -> String {
-        guard let date else { return "" }
-        return calendarDate.string(from: date).replacingOccurrences(of: "-", with: ":")
     }
 }

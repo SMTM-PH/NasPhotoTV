@@ -60,7 +60,7 @@ struct PhonePhotoPanel: View {
         .onAppear { model.start() }
         .onDisappear {
             model.stop()
-            if model.saved > 0 { onImported() }
+            if model.shouldRefreshLibrary { onImported() }
         }
         .onExitCommand { if !model.saving { dismiss() } }
     }
@@ -82,51 +82,66 @@ private final class PhotoTransferModel: ObservableObject {
     @Published private(set) var statusIsError = false
     @Published private(set) var latest: UIImage?
     @Published private(set) var saving = false
-    private(set) var saved = 0
-    private var active = false
+    private var saved = 0
+    private var hasUncertainImport = false
+    private var session: UUID?
     private let repository: FnOsRepository
+    var shouldRefreshLibrary: Bool { repository.isActive && (saved > 0 || hasUncertainImport) }
     private lazy var server = LocalUploadServer { [weak self] data in
-        guard let self, self.active, self.repository.isActive else { return (410, "电视上的传图页面已关闭") }
-        return await self.receive(data)
+        guard let self, let session = self.session, self.repository.isActive else { return (410, "电视上的传图页面已关闭") }
+        return await self.receive(data, session: session)
     }
 
     init(repository: FnOsRepository) { self.repository = repository }
 
     func start() {
-        active = true
+        guard session == nil, repository.isActive else { return }
+        session = UUID()
+        saved = 0
+        hasUncertainImport = false
+        status = "等待手机上传"
+        statusIsError = false
         if server.start() { urls = server.urls }
     }
 
     func stop() {
-        active = false
+        session = nil
         server.stop()
+        urls = []
+        latest = nil
+        saving = false
     }
 
-    private func receive(_ data: Data) async -> (Int, String) {
+    private func receive(_ data: Data, session: UUID) async -> (Int, String) {
+        let closed = (410, "电视上的传图页面已关闭")
+        func isCurrent() -> Bool { self.session == session && repository.isActive }
         saving = true
         statusIsError = false
         status = "电视已接收，正在检查照片…"
-        defer { saving = false }
+        defer { if self.session == session { saving = false } }
         let photo: PhonePhoto
         do {
             photo = try await Task.detached(priority: .userInitiated) { try PhonePhoto(data: data) }.value
         } catch {
+            guard isCurrent() else { return closed }
             statusIsError = true
             status = error.localizedDescription
             return (415, status)
         }
-        guard active, repository.isActive else { return (410, "电视上的传图页面已关闭") }
+        guard isCurrent() else { return closed }
         status = "正在保存到飞牛 NAS…"
         do {
             try await repository.savePhonePhoto(photo)
-            guard active, repository.isActive else { return (410, "电视上的传图页面已关闭") }
+            guard isCurrent() else { return closed }
             saved += 1
             latest = UIImage(cgImage: photo.thumbnail)
             status = "已保存到飞牛 · \(saved) 张"
             return (200, status)
         } catch {
+            guard isCurrent() else { return closed }
             statusIsError = true
             if error is FnOsPhotoImportUncertain {
+                hasUncertainImport = true
                 status = "入库待核对 · 请先在飞牛相册检查原图，再决定是否重传"
                 return (409, status)
             }

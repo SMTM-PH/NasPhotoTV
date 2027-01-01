@@ -31,20 +31,8 @@ internal class FnOsPhonePhotoUpload(private val api: FnOsApi) {
             .put("original_name", originalName)
             .put("file_name", stagedName)
         val notice = JSONObject().put("folder_path", folder).put("file_list", JSONArray().put(uploaded))
-        onImportStarting()
-        val result = api.postUploadNotice(UPLOAD_NOTICE, notice)
-        val entry = result.optJSONArray("list")?.optJSONObject(0)
-            ?: throw FnOsPhotoImportUncertain()
-        val refused = when (val error = entry.opt("error")) {
-            null, JSONObject.NULL -> false
-            is Boolean -> error
-            is Number -> error.toDouble() != 0.0
-            is String -> error.isNotBlank()
-            else -> true
-        }
-        if (refused) {
-            throw FnOsException("飞牛已接收照片文件，但拒绝将其加入相册")
-        }
+        val result = api.postUploadNotice(UPLOAD_NOTICE, notice, onImportStarting)
+        validatePhotoImportReceipt(result, originalName)
     }
 
     /** A positive result proves import; a missing row can also mean that indexing has not caught up. */
@@ -110,4 +98,36 @@ internal class FnOsPhonePhotoUpload(private val api: FnOsApi) {
         val uploadName = Regex("[0-9a-fA-F-]{36}\\.[A-Za-z]+")
         val uploadTime = DateTimeFormatter.ofPattern("uuuu:MM:dd HH:mm:ss", Locale.ROOT).withZone(ZoneOffset.UTC)
     }
+}
+
+/** 单张被明确拒绝时，仍可继续保存同批的其他照片。 */
+internal class FnOsPhotoRejected : Exception("飞牛已接收照片文件，但拒绝将其加入相册")
+
+/** 写操作不能把缺失的业务码当成失败重发，也不能把残缺的单张回执当成成功。 */
+internal fun validatePhotoImportReceipt(result: JSONObject, originalName: String) {
+    val code = when (val raw = result.opt("code") ?: result.opt("errno")) {
+        is Number -> raw.toInt().takeIf { it.toDouble() == raw.toDouble() }
+        is String -> raw.toIntOrNull()
+        else -> null
+    } ?: throw FnOsPhotoImportUncertain()
+    if (code != 0) throw FnOsException("飞牛未能将照片加入所选文件夹（代码 $code）")
+
+    val entries = result.optJSONArray("data") ?: result.optJSONObject("data")?.optJSONArray("list")
+    val entry = entries?.takeIf { it.length() == 1 }?.optJSONObject(0) ?: throw FnOsPhotoImportUncertain()
+    if (!entry.has("error") && !entry.has("original_name")) throw FnOsPhotoImportUncertain()
+    if (entry.has("original_name") && entry.optString("original_name") != originalName) {
+        throw FnOsPhotoImportUncertain()
+    }
+    val refused = when (val error = entry.opt("error")) {
+        null, JSONObject.NULL -> false
+        is Boolean -> error
+        is Number -> error.toDouble() != 0.0
+        is String -> when (error.trim().lowercase(Locale.ROOT)) {
+            "" -> false
+            "0", "false" -> throw FnOsPhotoImportUncertain()
+            else -> true
+        }
+        else -> throw FnOsPhotoImportUncertain()
+    }
+    if (refused) throw FnOsPhotoRejected()
 }

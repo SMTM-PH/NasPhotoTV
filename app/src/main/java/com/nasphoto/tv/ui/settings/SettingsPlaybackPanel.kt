@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -30,122 +31,104 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import com.nasphoto.tv.data.MediaCache
+import androidx.compose.ui.text.style.TextOverflow
 import com.nasphoto.tv.data.SettingsStore
 import com.nasphoto.tv.data.model.MediaType
-import com.nasphoto.tv.data.model.PortraitFit
 import com.nasphoto.tv.ui.common.MediaImage
 import com.nasphoto.tv.ui.common.Placeholder
 import com.nasphoto.tv.ui.common.colorForUrl
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
+import com.nasphoto.tv.ui.theme.TvImage
 import com.nasphoto.tv.ui.theme.TvType
 
-/**
- * 右栏 · 视频播放：用 NAS 上真实的第一条视频做封面预览，右侧是实际生效的两条播放参数。
- */
+/** 用当前账号的首条视频作封面，在设置栏旁直接显示本机默认输出。 */
 @Composable
 fun SettingsPlaybackPanel(store: SettingsStore, modifier: Modifier = Modifier) {
     val p = store.playback
-    val sample = MediaCache.recent.firstOrNull { it.type == MediaType.VIDEO }
+    val sample = store.currentMediaCache()?.recent?.firstOrNull { it.type == MediaType.VIDEO }
 
-    Column(modifier.fillMaxWidth()) {
-        PanelTitle("播放摘要", "播放器启动时使用的默认参数")
-        Spacer(Modifier.height(TvDimen.SpaceL))
+    Column(modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(TvDimen.SpaceS)) {
+        PanelTitle("播放摘要", "默认画面输出 · ${p.videoOutput.label}")
 
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-            Box(
-                Modifier
-                    .width(400.dp)
-                    .height(225.dp)
-                    .clip(RoundedCornerShape(TvDimen.RadiusL))
-                    .background(TvColor.BgElevated),
-            ) {
-                if (sample != null) {
-                    MediaImage(
-                        url = sample.thumbnailUrl,
-                        contentDescription = sample.title,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(225.dp),
-                        targetWidth = 720,
-                    )
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(96.dp)
-                            .align(Alignment.BottomCenter)
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.80f)),
-                                ),
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clip(RoundedCornerShape(TvDimen.RadiusL))
+                .background(TvColor.BgElevated),
+        ) {
+            if (sample != null) {
+                MediaImage(
+                    url = sample.thumbnailUrl,
+                    contentDescription = sample.title,
+                    modifier = Modifier.fillMaxSize(),
+                    targetWidth = TvImage.AlbumCoverPx,
+                )
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(TvDimen.SpaceXxl + TvDimen.SpaceM)
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.80f)),
                             ),
-                    )
-                    Box(
-                        Modifier
-                            .align(Alignment.Center)
-                            .size(64.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.42f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            Icons.Outlined.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(34.dp),
-                            tint = Color.White.copy(alpha = 0.92f),
-                        )
-                    }
-                    Column(
-                        Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(TvDimen.SpaceM),
-                    ) {
-                        Text(
-                            text = sample.title,
-                            fontSize = TvType.Caption,
-                            fontWeight = FontWeight.Medium,
-                            color = Color.White.copy(alpha = 0.94f),
-                        )
-                        Text(
-                            text = listOfNotNull(
-                                sample.resolution.takeIf { it.isNotBlank() },
-                                sample.extension.takeIf { it.isNotBlank() },
-                            ).joinToString(" · "),
-                            fontSize = TvType.Tiny,
-                            color = Color.White.copy(alpha = 0.62f),
-                        )
-                    }
-                } else {
-                    Placeholder(colorForUrl("no-video"), Modifier.fillMaxWidth().height(225.dp))
-                    Text(
-                        text = "NAS 上还没有视频",
-                        fontSize = TvType.Caption,
-                        color = Color.White.copy(alpha = 0.75f),
-                        modifier = Modifier.align(Alignment.Center),
+                        ),
+                )
+                Box(
+                    Modifier
+                        .align(Alignment.Center)
+                        .size(TvDimen.CinemaHeaderHeight)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.42f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Outlined.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(TvDimen.IconSize),
+                        tint = Color.White.copy(alpha = 0.92f),
                     )
                 }
-            }
-
-            Spacer(Modifier.width(TvDimen.SpaceL))
-
-            Column(
-                Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(TvDimen.SpaceXs),
-            ) {
-                ParamRow("自动连播", p.autoPlayNext)
-                ParamRow("循环播放", p.loopMode)
-                ParamRow("竖屏画面", p.portraitFit != PortraitFit.FIT)
-                ParamRow("画面旋转", p.rotation != com.nasphoto.tv.data.model.VideoRotation.NONE)
+                Column(
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(TvDimen.SpaceM),
+                ) {
+                    Text(
+                        text = sample.title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        fontSize = TvType.Caption,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White.copy(alpha = 0.94f),
+                    )
+                    Text(
+                        text = listOfNotNull(
+                            sample.resolution.takeIf { it.isNotBlank() },
+                            sample.extension.takeIf { it.isNotBlank() },
+                        ).joinToString(" · "),
+                        fontSize = TvType.Tiny,
+                        color = Color.White.copy(alpha = 0.62f),
+                    )
+                }
+            } else {
+                Placeholder(colorForUrl("no-video"), Modifier.fillMaxSize())
+                Text(
+                    text = "NAS 上还没有视频",
+                    fontSize = TvType.Caption,
+                    color = Color.White.copy(alpha = 0.75f),
+                    modifier = Modifier.align(Alignment.Center),
+                )
             }
         }
-
-        Spacer(Modifier.height(TvDimen.SpaceL))
-
         val summary = buildList {
-            if (p.autoPlayNext) add("播完自动播放下一个") else add("播完停在当前画面")
-            if (p.loopMode) add("单条循环") else add("不循环")
+            add(when {
+                p.loopMode -> "单条循环"
+                p.autoPlayNext -> "自动连播"
+                else -> "播完停止"
+            })
             add("竖屏 ${p.portraitFit.label}")
             add("画面 ${p.rotation.label}")
         }.joinToString(" · ")
@@ -161,38 +144,11 @@ fun SettingsPlaybackPanel(store: SettingsStore, modifier: Modifier = Modifier) {
             Icon(
                 Icons.Outlined.Info,
                 contentDescription = null,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(TvDimen.SpaceM),
                 tint = TvColor.AccentAlt.copy(alpha = 0.85f),
             )
             Spacer(Modifier.width(TvDimen.SpaceS))
             Text(summary, fontSize = TvType.Tiny, color = TvColor.TextSecondary)
         }
-    }
-}
-
-/** 一条参数：开/关 + 圆点 */
-@Composable
-private fun ParamRow(label: String, on: Boolean) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .height(44.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            Modifier
-                .size(8.dp)
-                .clip(CircleShape)
-                .background(if (on) TvColor.Accent else TvColor.TextTertiary.copy(alpha = 0.35f)),
-        )
-        Spacer(Modifier.width(TvDimen.SpaceS))
-        Text(label, fontSize = TvType.Caption, color = TvColor.TextSecondary)
-        Spacer(Modifier.weight(1f))
-        Text(
-            text = if (on) "开启" else "关闭",
-            fontSize = TvType.Caption,
-            fontWeight = FontWeight.Medium,
-            color = if (on) TvColor.Accent else TvColor.TextTertiary,
-        )
     }
 }

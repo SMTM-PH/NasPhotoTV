@@ -10,6 +10,8 @@ final class MusicStore: ObservableObject {
     static let shared = MusicStore()
 
     @Published private(set) var trackNames: [String] = []
+    /// 同名文件替换后列表内容可能不变，仍需让正在试听的「最新上传」重新读取。
+    @Published private(set) var revision: Int = 0
 
     let dir: URL = {
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -32,6 +34,7 @@ final class MusicStore: ObservableObject {
         let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         trackNames = files
             .filter { url in
+                guard url.pathExtension != "uploading" else { return false }
                 guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
                 return (values.isRegularFile ?? false) && (values.fileSize ?? 0) > 0
             }
@@ -41,6 +44,7 @@ final class MusicStore: ObservableObject {
                 return a > b
             }
             .map { $0.lastPathComponent }
+        revision += 1
     }
 
     static func sanitizeName(_ raw: String) -> String {
@@ -57,9 +61,13 @@ final class MusicStore: ObservableObject {
 
 final class LocalUploadServer: ObservableObject {
 
-    private let token = UUID().uuidString.lowercased()
+    // 关闭面板时一并断开已接收、仍在传输正文的连接。重新打开后只接受新链接。
+    private let clientLock = NSLock()
+    private var activeToken: String?
+    private var clients = Set<Int32>()
     private let photoHandler: (@MainActor (Data) async -> (Int, String))?
     private let photoSlot = DispatchSemaphore(value: 1)
+    private var photoReceipts: [String: (digest: String, status: Int, message: String)] = [:]
     private var listenFd: Int32 = -1
     private var worker: Thread?
     @Published private(set) var urls: [String] = []
@@ -68,7 +76,7 @@ final class LocalUploadServer: ObservableObject {
         self.photoHandler = photoHandler
     }
 
-    func start() -> Bool {
+    func start(loopbackOnly: Bool = false) -> Bool {
         guard listenFd < 0 else { return true }
         let ports = photoHandler == nil ? 8899..<8909 : 8910..<8920
         for port in ports {
@@ -79,7 +87,7 @@ final class LocalUploadServer: ObservableObject {
             var addr = sockaddr_in()
             addr.sin_family = sa_family_t(AF_INET)
             addr.sin_port = UInt16(port).bigEndian
-            addr.sin_addr.s_addr = UInt32(0).bigEndian
+            addr.sin_addr.s_addr = loopbackOnly ? inet_addr("127.0.0.1") : UInt32(0).bigEndian
             let bound = withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                     bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -87,9 +95,12 @@ final class LocalUploadServer: ObservableObject {
             }
             if bound == 0, listen(fd, 50) == 0 {
                 listenFd = fd
-                urls = Self.lanAddresses().map { "http://\($0):\(port)/u/\(token)/" }
+                let token = UUID().uuidString.lowercased()
+                clientLock.withLock { activeToken = token }
+                let addresses = loopbackOnly ? ["127.0.0.1"] : Self.lanAddresses()
+                urls = addresses.map { "http://\($0):\(port)/u/\(token)/" }
                 let capturedFd = fd
-                worker = Thread { Self.acceptLoop(fd: capturedFd, server: self) }
+                worker = Thread { self.acceptLoop(fd: capturedFd, token: token) }
                 worker?.name = "local-upload"
                 worker?.start()
                 return true
@@ -100,6 +111,11 @@ final class LocalUploadServer: ObservableObject {
     }
 
     func stop() {
+        clientLock.withLock {
+            activeToken = nil
+            photoReceipts.removeAll()
+            for client in clients { shutdown(client, SHUT_RDWR) }
+        }
         if listenFd >= 0 {
             let fd = listenFd
             listenFd = -1
@@ -110,18 +126,23 @@ final class LocalUploadServer: ObservableObject {
         worker = nil
     }
 
-    private static func acceptLoop(fd: Int32, server: LocalUploadServer) {
-        while true {
+    private func acceptLoop(fd: Int32, token: String) {
+        while clientLock.withLock({ activeToken == token }) {
             let client = accept(fd, nil, nil)
             if client < 0 { break }
-            DispatchQueue.global(qos: .userInitiated).async {
-                server.handle(client: client)
+            let accepted = clientLock.withLock {
+                activeToken == token && clients.insert(client).inserted
+            }
+            guard accepted else { close(client); break }
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                handle(client: client, token: token)
+                _ = clientLock.withLock { clients.remove(client) }
                 close(client)
             }
         }
     }
 
-    private func handle(client: Int32) {
+    private func handle(client: Int32, token: String) {
         var timeout = timeval(tv_sec: 15, tv_usec: 0)
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
@@ -171,6 +192,13 @@ final class LocalUploadServer: ObservableObject {
                 respond(client: client, code: 413, type: "text/plain; charset=utf-8", body: "照片需小于 32 MB")
                 return
             }
+            let idHeader = "x-upload-id:"
+            let uploadId = lines.dropFirst().first { $0.lowercased().hasPrefix(idHeader) }
+                .map { $0.dropFirst(idHeader.count).trimmingCharacters(in: .whitespaces) }
+            if let uploadId, uploadId.range(of: "^[a-f0-9]{32}$", options: .regularExpression) == nil {
+                respond(client: client, code: 400, type: "text/plain; charset=utf-8", body: "传图标识无效，请重新扫码")
+                return
+            }
             guard photoSlot.wait(timeout: .now()) == .success else {
                 respond(client: client, code: 429, type: "text/plain; charset=utf-8", body: "电视正在保存另一张，请稍后再试")
                 return
@@ -186,11 +214,25 @@ final class LocalUploadServer: ObservableObject {
                 respond(client: client, code: 400, type: "text/plain; charset=utf-8", body: "照片数据未传完")
                 return
             }
+            // 手机可能在电视已入库后才断网。同一轮接收内，只返回上次回执，不能再次写 NAS。
+            let digest = uploadId == nil ? "" : FnOsCrypto.sha256Hex(body)
+            if let uploadId, let receipt = clientLock.withLock({ activeToken == token ? photoReceipts[uploadId] : nil }) {
+                let same = digest == receipt.digest
+                respond(client: client, code: same ? receipt.status : 400, type: "text/plain; charset=utf-8",
+                        body: same ? receipt.message : "传图标识与原照片不匹配，请重新选择")
+                return
+            }
             let finished = DispatchSemaphore(value: 0)
             Task { @MainActor in
+                defer { finished.signal() }
+                guard self.clientLock.withLock({ self.activeToken == token }) else { return }
                 let (status, message) = await photoHandler(body)
+                if let uploadId, status == 200 || status == 409 {
+                    self.clientLock.withLock {
+                        if self.activeToken == token { self.photoReceipts[uploadId] = (digest, status, message) }
+                    }
+                }
                 self.respond(client: client, code: status, type: "text/plain; charset=utf-8", body: message)
-                finished.signal()
             }
             finished.wait()
         case ("POST", _) where photoHandler == nil && route.hasPrefix("/upload"):
@@ -298,25 +340,64 @@ final class LocalUploadServer: ObservableObject {
         button,input{font:inherit;margin-top:1rem}button{padding:.7rem 1.4rem}p{line-height:1.6}</style>
         <h1>手机传图</h1><p>选择照片上传，原图保存到电视已连接的飞牛 NAS。</p>
         <input id="photo" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" multiple>
-        <br><button id="send">开始上传</button><p id="status" role="status"></p>
+        <br><button id="send">开始上传</button>
+        <button id="imported" hidden>已核对入库，继续下一张</button>
+        <p id="status" role="status"></p>
         <script>
-        const button=document.querySelector('#send'), status=document.querySelector('#status');
-        button.onclick=async()=>{
-          const photos=[...document.querySelector('#photo').files];
-          if(!photos.length){status.textContent='请先选择照片';return}
-          button.disabled=true;
-          let saved=0;
-          try{
-            for(const photo of photos){
-              status.textContent='正在保存 '+(saved+1)+' / '+photos.length;
-              const response=await fetch('./upload',{method:'POST',body:photo,headers:{'Content-Type':'application/octet-stream'}});
-              if(!response.ok)throw Error(await response.text());
-              saved++;
-            }
-            status.textContent='已保存 '+saved+' 张到飞牛 NAS';
-          }catch(error){status.textContent='本批已保存 '+saved+' 张。'+error.message+'。请先查看电视和飞牛相册再重试。'}
-          finally{button.disabled=false;document.querySelector('#photo').value=''}
+        const picker=document.querySelector('#photo'), button=document.querySelector('#send');
+        const imported=document.querySelector('#imported'), status=document.querySelector('#status');
+        let next=0, uploadId=null;
+        function reset(){
+          next=0;uploadId=null;imported.hidden=true;
+          button.textContent='开始上传';status.textContent='';
+        }
+        picker.onclick=event=>{
+          if(uploadId&&!confirm('重新选图会清除本批进度。请先核对已入库的照片，避免重复上传。'))event.preventDefault();
         };
+        picker.onchange=reset;
+        button.onclick=()=>{
+          if(!imported.hidden){
+            if(!confirm('已在飞牛相册确认这张照片未入库吗？重传已入库的照片可能造成重复。'))return;
+            uploadId=null;
+          }
+          return sendBatch();
+        };
+        imported.onclick=()=>{next++;uploadId=null;return sendBatch()};
+        async function sendBatch(){
+          const photos=picker.files;
+          if(!photos.length){status.textContent='请先选择照片';return}
+          button.disabled=true;picker.disabled=true;imported.hidden=true;
+          button.textContent='正在上传';
+          try{
+            while(next<photos.length){
+              const photo=photos[next];
+              const progress='第 '+(next+1)+' / '+photos.length+' 张（'+photo.name+'）';
+              status.textContent='正在保存'+progress;
+              if(!uploadId)uploadId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
+              const response=await fetch('./upload',{method:'POST',body:photo,
+                headers:{'Content-Type':'application/octet-stream','X-Upload-Id':uploadId}});
+              const message=await response.text();
+              if(response.status===409){
+                status.textContent=progress+'入库待核对。请在飞牛相册查找原图，避免重复上传。';
+                button.textContent='已核对未入库，重传这张';imported.hidden=false;
+                return;
+              }
+              if(response.status!==200){
+                const closed=response.status===404||response.status===410;
+                status.textContent=progress+'。'+(closed?'链接已失效，请先核对相册再重新扫码。':message);
+                button.textContent='从这张重试';
+                return;
+              }
+              next++;uploadId=null;
+            }
+            const count=next;
+            picker.value='';reset();
+            status.textContent='已保存 '+count+' 张到飞牛 NAS';
+          }catch(error){
+            status.textContent='第 '+(next+1)+' 张未收到回执。保持电视接收页打开，恢复网络后在此重试。';
+            button.textContent='从这张重试';
+          }finally{button.disabled=false;picker.disabled=false}
+        }
         </script></html>
         """
 
@@ -352,18 +433,19 @@ final class MusicPlayer: ObservableObject {
 
     private var player: AVAudioPlayer?
 
-    func play(url: URL, volume: Double) {
+    @discardableResult
+    func play(url: URL, volume: Double) -> Bool {
         stop()
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
         do {
             let p = try AVAudioPlayer(contentsOf: url)
             p.numberOfLoops = -1
             p.volume = Float(min(max(volume, 0), 1))
-            p.prepareToPlay()
-            p.play()
+            guard p.prepareToPlay(), p.play() else { return false }
             player = p
+            return true
         } catch {
-            player = nil
+            return false
         }
     }
 

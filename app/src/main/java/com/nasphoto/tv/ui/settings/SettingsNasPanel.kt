@@ -43,7 +43,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.nasphoto.tv.data.MediaCache
 import com.nasphoto.tv.data.SettingsStore
 import com.nasphoto.tv.ui.theme.TvColor
 import com.nasphoto.tv.ui.theme.TvDimen
@@ -56,6 +55,7 @@ import com.nasphoto.tv.ui.theme.TvType
 @Composable
 fun SettingsNasPanel(store: SettingsStore, feedback: SettingsFeedback, modifier: Modifier = Modifier) {
     val nas = store.nas
+    val cache = store.currentMediaCache()
     val testing = feedback.nasTesting
     val failed = feedback.nasTestOk == false
 
@@ -202,10 +202,10 @@ fun SettingsNasPanel(store: SettingsStore, feedback: SettingsFeedback, modifier:
                             if (nas.accessCode.isBlank()) "未启用" else "已设置",
                             TvColor.TextSecondary,
                         )
-                        MetricRow("照片", "${MediaCache.photoCount} 张", TvColor.TextSecondary)
-                        MetricRow("相册", "${MediaCache.albums.size} 个", TvColor.TextSecondary)
+                        MetricRow("照片", "${cache?.photoCount ?: 0} 张", TvColor.TextSecondary)
+                        MetricRow("相册", "${cache?.albums?.size ?: 0} 个", TvColor.TextSecondary)
                     } else {
-                        MetricRow("媒体", "${MediaCache.photoCount} 张照片 · ${MediaCache.albums.size} 个相册", TvColor.TextSecondary)
+                        MetricRow("媒体", "${cache?.photoCount ?: 0} 张照片 · ${cache?.albums?.size ?: 0} 个相册", TvColor.TextSecondary)
                     }
                 }
             }

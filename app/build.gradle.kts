@@ -20,8 +20,8 @@ android {
         // java.time 等 API 26 才有的类由 core library desugaring 提供。
         minSdk = 23
         targetSdk = 34
-        versionCode = 23
-        versionName = "1.2.17"
+        versionCode = 24
+        versionName = "1.2.18"
     }
 
     signingConfigs {

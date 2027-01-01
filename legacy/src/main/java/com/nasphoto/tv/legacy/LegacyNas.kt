@@ -36,6 +36,7 @@ internal class LegacyNas(
     private val password: String,
     private val accessCode: String,
 ) {
+    private val requestIds = FnOsReqId()
     private val endpoint = LegacyEndpoint(address)
     private val prefs = context.getSharedPreferences("fnos_device", Context.MODE_PRIVATE)
     private val tls = LegacyTls(endpoint, context.getSharedPreferences("fnos_cert_pins", Context.MODE_PRIVATE))
@@ -85,8 +86,8 @@ internal class LegacyNas(
         try {
             active()
             ws.connect(endpoint, tls, cookieHeader("/websocket"))
-            FnOsReqId.reset()
-            val hello = ws.request(JSONObject().put("req", "util.crypto.getRSAPub").put("reqid", FnOsReqId.next()))
+            requestIds.reset()
+            val hello = ws.request(JSONObject().put("req", "util.crypto.getRSAPub").put("reqid", requestIds.next()))
             val key = hello.field("pub")
             val si = hello.field("si")
             if (hello.optInt("errno") != 0 || key.isBlank() || si.isBlank()) {
@@ -132,7 +133,7 @@ internal class LegacyNas(
 
     private fun request(method: String, si: String) = JSONObject()
         .put("req", method)
-        .put("reqid", FnOsReqId.next())
+        .put("reqid", requestIds.next())
         .put("si", si)
         .put("deviceType", "AndroidTV")
         .put("deviceName", "NAS Photo TV")

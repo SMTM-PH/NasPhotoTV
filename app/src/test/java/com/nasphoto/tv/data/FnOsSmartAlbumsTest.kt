@@ -221,6 +221,23 @@ class FnOsSmartAlbumsTest {
     }
 
     @Test
+    fun olderDetailsWithAPreviewOrFileTypeStillUseRealMediaStreams() = runBlocking<Unit> {
+        val helper = helper(
+            post = { _, _ -> JSONObject("""{"list":[{"id":7,"session":"s"},{"id":8,"session":"v"}]}""") },
+            get = { _, params ->
+                if (params.toMap()["id"] == "7") {
+                    JSONObject("""{"id":7,"fileName":"sky.jpg","category":"photo","additional":{"thumbnail":{"mUrl":"/thumb"}}}""")
+                } else JSONObject("""{"id":8,"fileName":"sky.mp4","fileType":"video"}""")
+            },
+        )
+        val (photo, video) = helper.getMedia("smart:scene:sky")
+        assertEquals(absolute("/thumb"), photo.thumbnailUrl)
+        assertEquals(absolute("/p/api/v1/stream/p/t/7/o/s"), photo.url)
+        assertEquals(MediaType.VIDEO, video.type)
+        assertEquals(absolute("/p/api/v1/stream/v/8"), video.url)
+    }
+
+    @Test
     fun failedOrIncompleteDetailsNeverProduceFakePhotosOrEnterTheCache() = runBlocking<Unit> {
         val failure = IOException("Detail unavailable")
         var detailCalls = 0
@@ -297,17 +314,15 @@ class FnOsSmartAlbumsTest {
     /** Mirrors the repository parser's input contract, without depending on Android networking. */
     private fun parsedMedia(json: JSONObject): MediaItem? {
         val id = json.optLong("id", 0L).takeIf { it > 0 } ?: return null
-        val thumb = json.optJSONObject("additional")?.optJSONObject("thumbnail") ?: JSONObject()
-        val video = json.optString("category") == "video"
-        val motion = thumb.optString("videoUrl")
+        val urls = resolveMediaUrls(json, id, "https://nas.test:5667")
         return MediaItem(
             id = id.toString(),
             title = json.optString("fileName"),
-            type = if (video) MediaType.VIDEO else MediaType.PHOTO,
-            url = absolute(if (video) motion else thumb.optString("originalUrl")),
-            thumbnailUrl = absolute(thumb.optString("mUrl")),
-            isLive = json.optInt("isLive") == 1 && motion.isNotEmpty(),
-            liveUrl = if (json.optInt("isLive") == 1) absolute(motion) else "",
+            type = if (isVideoRecord(json)) MediaType.VIDEO else MediaType.PHOTO,
+            url = urls.fullUrl,
+            thumbnailUrl = urls.thumbnailUrl,
+            isLive = urls.liveUrl.isNotEmpty(),
+            liveUrl = urls.liveUrl,
         )
     }
 

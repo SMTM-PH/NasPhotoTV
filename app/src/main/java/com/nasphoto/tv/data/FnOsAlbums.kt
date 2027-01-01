@@ -21,8 +21,11 @@ import org.json.JSONObject
 
 internal enum class AlbumSource { OWN, SHARED }
 
+private val deniedAlbumCodes = setOf(401, 403, 404, 410)
+
 internal fun FnOsException.deniesAlbumAccess(): Boolean =
-    httpStatus in setOf(401, 403, 404, 410) || httpStatus == null && listOf(
+    if (httpStatus != null) httpStatus in deniedAlbumCodes
+    else businessCode in deniedAlbumCodes || businessCode == 5001 || listOf(
         "权限", "无权", "取消分享", "取消共享", "已撤销", "不存在", "已失效", "已删除",
         "permission", "denied", "forbidden", "not found", "code 403", "code 404",
     ).any { message.orEmpty().contains(it, ignoreCase = true) }

@@ -295,6 +295,40 @@ class GalleryLoadingTest {
     }
 
     @Test
+    fun restoringAYearThenChangingItKeepsTheBackgroundRequest() = runBlocking<Unit> {
+        withTimeout(5_000) {
+            val priority = MutableStateFlow<Int?>(2015)
+            val started = Channel<Int>(Channel.UNLIMITED)
+            val cancelled = CompletableDeferred<Int>()
+            val release = CompletableDeferred<Unit>()
+            val years = listOf(2026, 2015, 2000)
+            val gallery = gallery { path, params ->
+                if (path == TIMELINE) return@gallery timeline(years.map { LocalDate.of(it, 1, 1) to 1L })
+                val year = params.getValue("start_time").take(4).toInt()
+                started.send(year)
+                if (year != 2000) {
+                    try {
+                        release.await()
+                    } catch (error: CancellationException) {
+                        cancelled.complete(year)
+                        throw error
+                    }
+                }
+                page(listOf(item(year.toLong(), "$year-01-01")))
+            }
+            val loading = async { gallery.loadTimeline(priority) {} }
+            assertEquals(setOf(2026, 2015), setOf(started.receive(), started.receive()))
+            priority.value = 2000
+            assertEquals(2015, cancelled.await())
+            assertEquals(2000, started.receive())
+            release.complete(Unit)
+            assertEquals(years.toSet(), loading.await().completedYears)
+            assertEquals(2015, started.receive())
+            assertTrue(started.tryReceive().isFailure)
+        }
+    }
+
+    @Test
     fun failedYearKeepsItsPagesAndRetrySkipsCompleteYearsAndIndex() = runBlocking<Unit> {
         var online = false
         val requests = mutableListOf<String>()

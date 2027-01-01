@@ -176,6 +176,7 @@ internal class FnOsGallery(
         val index = state.index
         val pending = (index.keys - state.progress.completedYears).toMutableSet()
         val running = linkedMapOf<Int, Deferred<YearResult>>()
+        var prioritySlot: Int? = null
         val changed = Channel<Unit>(Channel.CONFLATED)
         val watch = launch { priorityYear.collect { changed.trySend(Unit) } }
 
@@ -200,16 +201,19 @@ internal class FnOsGallery(
                 checkCurrent()
                 val priority = priorityYear.value?.takeIf { it in pending }
                 if (priority != null && priority !in running) {
-                    // 连续切年时让出上一个临时优先位，原年份稍后继续补齐。
-                    if (running.size == 2) running.remove(running.keys.last())?.cancel()
+                    // 恢复筛选或上一批后台加载先完成时，优先请求可能先于后台请求启动。
+                    // 只让出上一个优先位，后台年份保留已读的分页。
+                    if (running.size == 2) running.remove(prioritySlot)?.cancel()
                     start(priority)
+                    prioritySlot = priority
                 }
                 if (running.isEmpty() || running.size == 1 && priority in running) {
+                    prioritySlot = priority
                     pending.firstOrNull { it !in running }?.let(::start)
                 }
                 val result = select<YearResult?> {
                     changed.onReceive { null }
-                    // 只把失败年份放回队列。取消整轮加载会等待阻塞的其他 HTTP 请求退出。
+                    // 只把失败年份放回队列，保留其他年份的读取进度。
                     if (retries != null) retries.onReceive {
                         checkCurrent()
                         pending.addAll(state.progress.failedYears)

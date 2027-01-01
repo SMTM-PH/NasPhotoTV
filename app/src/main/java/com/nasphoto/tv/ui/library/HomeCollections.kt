@@ -5,7 +5,9 @@
 
 package com.nasphoto.tv.ui.library
 
+import com.nasphoto.tv.data.model.Album
 import com.nasphoto.tv.data.model.MediaItem
+import com.nasphoto.tv.data.model.Person
 import com.nasphoto.tv.data.model.MediaType
 import com.nasphoto.tv.ui.LibraryState
 import java.time.LocalDate
@@ -21,10 +23,10 @@ internal data class HomeCollection(
     val id: String,
     val title: String,
     val subtitle: String,
-    /** 只有回忆类集合才预置媒体；智能分类为空，播放时再加载。 */
+    /** 按时间和回忆分组时持有时间线上的媒体，其余集合按需加载。 */
     val items: List<MediaItem> = emptyList(),
-    /** 非空表示这是飞牛 AI 场景/事物分类，值为分类 id。 */
-    val smartAlbumId: String? = null,
+    /** 详情页使用的原始标识，不含首页列表的命名空间。 */
+    val sourceId: String = id,
     val coverUrl: String = "",
     val itemCount: Int = items.size,
 ) {
@@ -46,7 +48,7 @@ internal fun smartHomeCollections(state: LibraryState): List<HomeCollection> =
             id = "smart:${album.id}",
             title = album.name,
             subtitle = if (album.itemCount > 0) "${album.itemCount} 项" else "",
-            smartAlbumId = album.id,
+            sourceId = album.id,
             coverUrl = album.coverUrl,
             itemCount = album.itemCount,
         )
@@ -58,3 +60,43 @@ internal fun onThisDayCollections(libraryItems: List<MediaItem>, today: LocalDat
         HomeCollection(memory.key, memory.title, memory.subtitle, items = memory.items)
     }
 }
+
+internal fun peopleHomeCollections(people: List<Person>): List<HomeCollection> =
+    people.distinctBy { it.id }.map {
+        HomeCollection(
+            id = "person:${it.id}",
+            sourceId = it.id,
+            title = it.displayName,
+            subtitle = if (it.itemCount > 0) "${it.itemCount} 项" else "",
+            coverUrl = it.coverUrl,
+            itemCount = it.itemCount,
+        )
+    }
+
+internal fun placeHomeCollections(places: List<Album>): List<HomeCollection> =
+    places.distinctBy { it.id }.map {
+        HomeCollection(
+            id = "place:${it.id}",
+            sourceId = it.id,
+            title = it.name,
+            subtitle = listOfNotNull(
+                it.subtitle.takeIf(String::isNotBlank),
+                "${it.itemCount} 项".takeIf { _ -> it.itemCount > 0 },
+            ).joinToString(" · "),
+            coverUrl = it.coverUrl,
+            itemCount = it.itemCount,
+        )
+    }
+
+/** 时间线按拍摄时间倒序到达。仅按年份拆分，保留年内顺序和视频。 */
+internal fun yearHomeCollections(timeline: List<MediaItem>): List<HomeCollection> =
+    timeline.asSequence().filter { it.type != MediaType.AUDIO }.distinctBy { it.id }
+        .groupBy { it.dateTaken.year }.toSortedMap(reverseOrder()).map { (year, items) ->
+            HomeCollection(
+                id = "year:$year",
+                sourceId = year.toString(),
+                title = "$year 年",
+                subtitle = "${items.size} 项",
+                items = items,
+            )
+        }
